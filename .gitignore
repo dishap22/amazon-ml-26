@@ -4,6 +4,7 @@ student_resource/
 # Competition data 
 data/train/*.tsv
 data/test/*.tsv
+data/cache/
 
 # Generated outputs
 output/*.tsv
