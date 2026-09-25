@@ -1,0 +1,104 @@
+"""Matcher and entity-split tests. Run with `python tests/test_train.py`."""
+
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from business_entity_resolution.features.feature_builder import FEATURE_COLUMNS  # noqa: E402
+from business_entity_resolution.models import (  # noqa: E402
+    Matcher, fit_from_chunks, train_matcher, train_validation_split, tune_threshold,
+)
+from business_entity_resolution.evaluation.evaluate import macro_fbeta  # noqa: E402
+from business_entity_resolution.models.matcher import decisions_at_threshold  # noqa: E402
+
+
+def test_split_is_by_entity_and_deterministic():
+    ids = [f"S1-{i}" for i in range(100)]
+    train_a, val_a = train_validation_split(ids, 0.2, seed=42)
+    train_b, val_b = train_validation_split(ids, 0.2, seed=42)
+    assert train_a == train_b and val_a == val_b
+    assert set(train_a).isdisjoint(val_a)
+    assert set(train_a) | set(val_a) == set(ids)
+    assert len(val_a) == 20
+
+
+def test_threshold_prefers_fewer_false_merges():
+    # x is a true match at 0.9. y and z are false merges at 0.6.
+    # Entity B is a singleton, so predicting z drops its score to 0.
+    ground_truth = {"A": {"x"}, "B": set()}
+    threshold = tune_threshold([0.9, 0.6, 0.6], ["A", "A", "B"], ["x", "y", "z"], ground_truth)
+    assert threshold > 0.6
+    predicted = decisions_at_threshold([0.9, 0.6, 0.6], ["A", "A", "B"], ["x", "y", "z"], threshold)
+    assert macro_fbeta(predicted, ground_truth) == 1.0
+
+
+def test_matcher_trains_on_train_entities_only_and_roundtrips(tmp_path=None):
+    rows = []
+    source_ids = []
+    candidate_ids = []
+    labels = []
+    for index in range(40):
+        entity = f"S1-{index}"
+        positive = index % 2 == 0
+        features = {column: 0.0 for column in FEATURE_COLUMNS}
+        features["name_exact"] = 1.0 if positive else 0.0
+        features["addr_jaccard"] = 1.0 if positive else 0.0
+        rows.append(features)
+        source_ids.append(entity)
+        candidate_ids.append(f"S2-{index}")
+        labels.append(1.0 if positive else 0.0)
+    frame = pd.DataFrame(rows, columns=FEATURE_COLUMNS)
+    train_ids, val_ids = train_validation_split(source_ids, 0.25, seed=1)
+    truth = {
+        entity: {candidate} if label == 1.0 else set()
+        for entity, candidate, label in zip(source_ids, candidate_ids, labels)
+    }
+    matcher = train_matcher(
+        frame, np.asarray(labels), source_ids, candidate_ids, truth, val_ids,
+        {"n_estimators": 20, "learning_rate": 0.2, "max_depth": 2, "seed": 1},
+    )
+    assert 0.0 < matcher.threshold <= 0.99
+    probabilities = matcher.predict_proba(frame)
+    assert ((probabilities >= matcher.threshold) == matcher.predict(frame)).all()
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "matcher.pkl"
+        matcher.save(path)
+        loaded = Matcher.load(path)
+    assert loaded.threshold == matcher.threshold
+    assert np.allclose(loaded.predict_proba(frame), probabilities)
+
+
+def test_chunked_fit_reads_training_rows_only():
+    rows = []
+    for index in range(30):
+        positive = index % 2 == 0
+        row = {column: (1.0 if positive else 0.0) for column in FEATURE_COLUMNS}
+        row["label"] = 1.0 if positive else 0.0
+        row["source1_entity_id"] = f"S1-{index}"
+        row["candidate_entity_id"] = f"S2-{index}"
+        row["is_val"] = index >= 24
+        rows.append(row)
+    frame = pd.DataFrame(rows)
+    with tempfile.TemporaryDirectory() as directory:
+        first = Path(directory) / "part-0.parquet"
+        second = Path(directory) / "part-1.parquet"
+        frame.iloc[:15].to_parquet(first, index=False)
+        frame.iloc[15:].to_parquet(second, index=False)
+        matcher = fit_from_chunks(
+            [first, second],
+            {"n_estimators": 15, "max_depth": 2, "learning_rate": 0.3, "min_child_weight": 1, "seed": 1},
+        )
+        probabilities = matcher.predict_proba(frame[FEATURE_COLUMNS])
+    assert probabilities[::2].mean() > probabilities[1::2].mean()
+
+
+if __name__ == "__main__":
+    tests = [value for key, value in dict(globals()).items() if key.startswith("test_")]
+    for test in tests:
+        test()
+    print(f"{len(tests)} passed")

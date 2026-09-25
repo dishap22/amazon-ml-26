@@ -32,7 +32,7 @@ match.
 | Blocking recipe | Blocking teammates | Measured and wired on `blocking`; accept before features |
 | `candidate_pairs.tsv` writer | Sathvika | Implemented on `sathvika/features`; full file not generated yet |
 | Pairwise features | Sathvika | Column order frozen on `sathvika/features`; not yet measured |
-| Matcher and threshold | Open | Not started |
+| Matcher and threshold | Sathvika | First holdout on `sathvika/features`; not the full train fit |
 | Test prediction, validation, write-up, zip | Whole team | Not started |
 
 Preprocessing details, fields, and measurements:
@@ -207,12 +207,31 @@ training starts.
 
 ## Stage 4 — Model and threshold
 
-Start with a gradient-boosted tree on the feature table. The final model must
-stay under 8 billion parameters and use an MIT or Apache-2.0 license.
+The classifier is XGBoost (`xgboost==2.1.2`, Apache-2.0). It is fit only on
+candidate pairs of the training entities. Token weights use those entities'
+names only. The threshold maximises macro F0.5 on held-out Source 1 entities.
+A higher threshold wins a tie. Predicting nothing for a singleton stays possible.
 
-Split by whole Source 1 entities. Choose the threshold that maximises macro
-F0.5 on the held-out entities, not pair accuracy. Predicting nothing for a
-singleton must remain possible.
+Command: `python scripts/train.py --sample 20000 --seed 42`
+
+20,000 Source 1 entities, all Source 2/3 targets, 16,000 fit / 4,000 holdout,
+730,456 candidate pairs. Threshold 0.59. Holdout macro F0.5 **0.880**
+(India 0.809, US 0.926). Pair precision 0.961, pair recall 0.782. Most of the
+lost score is partial overlap, then a match predicted empty. 28 of 233
+holdout singletons were given a false match.
+
+This is a sample, not the model to submit. The oracle ceiling on the same
+candidate recipe was about 0.954, so the matcher is leaving score on the table.
+
+The full Source 1 fit writes one parquet chunk per batch of entities, then
+XGBoost reads the training rows from those files. Run it on a machine with
+about 30 GB of RAM, such as a Kaggle high-memory notebook:
+
+```bash
+python scripts/train.py --sample 0 --chunk-size 20000 --seed 42 --cache-dir /path/to/train-cache
+```
+
+Upload only the four preprocessed train files. Test files stay closed.
 
 ## Stage 5 — Test run and submission
 

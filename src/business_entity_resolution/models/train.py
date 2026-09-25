@@ -1,14 +1,149 @@
-"""Training loop: candidate pairs + labels -> fitted Matcher + threshold."""
+"""Training loop: candidate pairs + labels -> fitted Matcher + threshold.
 
+Full-data fits read feature parquet chunks. One chunk is one batch of Source 1
+entities, so the pair table never has to sit in memory all at once.
+"""
 
-def train_matcher(train_pairs, ground_truth, config: dict | None = None):
-    """Fit a Matcher and tune its threshold. Returns the fitted Matcher."""
-    raise NotImplementedError
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
+
+from business_entity_resolution.features.feature_builder import FEATURE_COLUMNS
+
+from .matcher import DEFAULT_XGB, Matcher, tune_threshold
 
 
 def train_validation_split(source1_ids, val_fraction: float = 0.2, seed: int = 42):
-    """Split Source 1 entities (not pairs) into train/validation groups.
+    """Split Source 1 entities (not pairs) into train and validation groups.
 
-    Split on entities so no Source 1 entity has pairs on both sides of the split.
+    The two groups are disjoint and together cover every id once. With more
+    than one entity, both sides are non-empty.
     """
-    raise NotImplementedError
+    if not 0 < val_fraction < 1:
+        raise ValueError("val_fraction must be between 0 and 1")
+    ids = list(dict.fromkeys(source1_ids))
+    if len(ids) < 2:
+        raise ValueError("need at least two Source 1 entities to split")
+    order = np.random.default_rng(seed).permutation(len(ids))
+    n_val = min(len(ids) - 1, max(1, int(round(len(ids) * val_fraction))))
+    val_positions = set(order[:n_val].tolist())
+    train_ids = [entity_id for index, entity_id in enumerate(ids) if index not in val_positions]
+    val_ids = [entity_id for index, entity_id in enumerate(ids) if index in val_positions]
+    return train_ids, val_ids
+
+
+def train_matcher(
+    features,
+    labels,
+    source_ids,
+    candidate_ids,
+    ground_truth: dict[str, set[str]],
+    val_ids,
+    config: dict | None = None,
+) -> Matcher:
+    """Fit on train entities and set the threshold from validation entities.
+
+    `source_ids[i]` is the Source 1 entity of feature row i. Validation
+    entities, including those with no candidate rows, are the only rows used
+    to choose the threshold.
+    """
+    val_ids = set(val_ids)
+    source_ids = np.asarray(source_ids)
+    candidate_ids = np.asarray(candidate_ids)
+    labels = np.asarray(labels)
+    is_val = np.array([entity_id in val_ids for entity_id in source_ids], dtype=bool)
+    if not (~is_val).any():
+        raise ValueError("training split has no candidate rows")
+
+    config = dict(config or {})
+    seed = int(config.get("seed", 42))
+    matcher = Matcher().fit(features.iloc[~is_val] if hasattr(features, "iloc") else features[~is_val],
+                             labels[~is_val], config)
+    val_truth = {entity_id: set(ground_truth.get(entity_id, ())) for entity_id in val_ids}
+    if is_val.any():
+        probabilities = matcher.predict_proba(
+            features.iloc[is_val] if hasattr(features, "iloc") else features[is_val]
+        )
+        groups = source_ids[is_val]
+        candidates = candidate_ids[is_val]
+    else:
+        probabilities, groups, candidates = [], [], []
+    matcher.threshold = tune_threshold(probabilities, groups, candidates, val_truth)
+    matcher.validation_ids = val_ids
+    matcher.seed = seed
+    return matcher
+
+
+class FeatureChunkIter:
+    """Yields training rows from feature parquet chunks, one file at a time."""
+
+    def __init__(self, paths):
+        import xgboost as xgb
+
+        class _Iter(xgb.DataIter):
+            def __init__(self, files):
+                self.files = [Path(path) for path in files]
+                self.index = 0
+                super().__init__()
+
+            def reset(self):
+                self.index = 0
+
+            def next(self, input_data):
+                while self.index < len(self.files):
+                    path = self.files[self.index]
+                    self.index += 1
+                    table = pq.read_table(path, columns=[*FEATURE_COLUMNS, "label", "is_val"])
+                    table = table.filter(pc.equal(table["is_val"], False))
+                    if table.num_rows == 0:
+                        continue
+                    frame = table.select([*FEATURE_COLUMNS, "label"]).to_pandas()
+                    input_data(data=frame[FEATURE_COLUMNS], label=frame["label"])
+                    return 1
+                return 0
+
+        self._iter = _Iter(paths)
+
+    @property
+    def iterator(self):
+        return self._iter
+
+
+def fit_from_chunks(paths, config: dict | None = None) -> Matcher:
+    """Fit the trees on training rows stored in feature parquet chunks."""
+    import xgboost as xgb
+
+    settings = dict(DEFAULT_XGB)
+    if config:
+        settings.update(config)
+    rounds = int(settings.pop("n_estimators", 300))
+    seed = int(settings.pop("seed", 42))
+    settings.pop("objective", None)
+    settings.pop("eval_metric", None)
+    settings.pop("tree_method", None)
+    threads = settings.pop("n_jobs", -1)
+    iterator = FeatureChunkIter(paths).iterator
+    matrix = xgb.QuantileDMatrix(iterator)
+    booster = xgb.train(
+        {
+            "objective": "binary:logistic",
+            "eval_metric": "logloss",
+            "tree_method": "hist",
+            "eta": settings.pop("learning_rate", 0.05),
+            "max_depth": settings.pop("max_depth", 6),
+            "subsample": settings.pop("subsample", 0.8),
+            "colsample_bytree": settings.pop("colsample_bytree", 0.8),
+            "min_child_weight": settings.pop("min_child_weight", 5),
+            "nthread": threads,
+            "seed": seed,
+        },
+        matrix,
+        num_boost_round=rounds,
+    )
+    matcher = Matcher(model=booster)
+    matcher.seed = seed
+    return matcher
