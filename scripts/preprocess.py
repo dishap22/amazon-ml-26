@@ -9,10 +9,14 @@ Usage:
 
 import argparse
 import json
-import resource
 import sys
 import time
 from pathlib import Path
+
+try:
+    import resource
+except ImportError:  # Windows has no `resource`; peak RSS is then unreported.
+    resource = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -53,7 +57,8 @@ def main() -> int:
         write_preprocessed_parquet(records, output, chunk_size=args.chunk_size)
         elapsed = time.perf_counter() - started
         # macOS reports bytes; Linux reports kilobytes. Darwin is the development OS.
-        peak_bytes = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        peak_bytes = (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+                      if resource else None)
         item = {
             "source": source,
             "rows": len(records),
