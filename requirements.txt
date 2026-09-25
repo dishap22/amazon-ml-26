@@ -1,0 +1,16 @@
+# Pin exact versions before the final submission zip — the organisers reproduce from this file.
+pandas==2.2.3
+numpy==2.1.3
+scikit-learn==1.5.2
+scipy==1.14.1
+
+# Blocking / string similarity
+rapidfuzz==3.10.1
+datasketch==1.6.5
+
+# Model
+xgboost==2.1.2
+
+# Notebooks
+jupyter==1.1.1
+matplotlib==3.9.2

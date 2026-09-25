@@ -1,0 +1,26 @@
+# Organiser-provided bundle, each teammate downloads it themselves
+student_resource/
+
+# Competition data 
+data/train/*.tsv
+data/test/*.tsv
+
+# Generated outputs
+output/*.tsv
+artifacts/*
+!artifacts/.gitkeep
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# Notebooks
+.ipynb_checkpoints/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
