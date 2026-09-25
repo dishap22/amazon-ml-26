@@ -1,8 +1,8 @@
 # Work plan — agree before the next stage
 
-Status: **proposal for team agreement**. Preprocessing is implemented on
-`sathvika/preprocessing`. Blocking, features, and the model are not accepted
-yet. Please comment on this file before those stages are merged.
+Status: **blocking recipe is frozen on `blocking` and waiting for team
+acceptance.** Preprocessing is already on `main`. Features and the model have
+not started. Please comment on this file before those stages begin.
 
 The scored output is `matching_results.tsv`. The metric is macro F0.5 over
 every Source 1 entity, including singletons. A false merge hurts about twice
@@ -28,22 +28,31 @@ match.
 | Stage | Owner to confirm | State |
 | --- | --- | --- |
 | Data loading and macro F0.5 evaluation | Disha | Done on `main` |
-| Name and address preprocessing | Sathvika | Done on `sathvika/preprocessing` |
-| Blocking and candidate files | Blocking teammates | In progress; not yet measured against this preprocessing |
-| Pairwise features | Open | Not started |
+| Name and address preprocessing | Sathvika | Done on `main` |
+| Blocking recipe | Blocking teammates | Measured and wired on `blocking`; accept before features |
+| `candidate_pairs.tsv` writer | Blocking teammates | Not written yet |
+| Pairwise features | Open | Not started. This is the next stage |
 | Matcher and threshold | Open | Not started |
 | Test prediction, validation, write-up, zip | Whole team | Not started |
 
 Preprocessing details, fields, and measurements:
 [preprocessing.md](preprocessing.md).
 
-Teammates reproduce the cleaned train tables locally:
+Teammates reproduce the cleaned train tables from `main`:
 
 ```bash
 git fetch origin
-git checkout sathvika/preprocessing
-git pull origin sathvika/preprocessing
+git checkout main
+git pull origin main
 python scripts/preprocess.py --data-dir data/train --split train
+```
+
+The frozen blocking recipe is on `blocking`:
+
+```bash
+git fetch origin
+git checkout blocking
+git pull origin blocking
 ```
 
 Useful columns are `name_norm`, `name_core`, `legal_suffix`, `name_glued`,
@@ -75,7 +84,10 @@ Done. The team is asked to accept these decisions:
 
 ## Stage 2 — Blocking
 
-Owner: blocking teammates. Merge preprocessing first, then measure.
+Measured. The recipe below is what `generate_candidates` now runs. Do not add
+passes to raise the train number. The India gap (about 86% recall against
+about 96% for the US) is left for pairwise features, not for another broad
+blocking pass.
 
 Each blocking pass may use one of these key types:
 
@@ -96,6 +108,74 @@ country:
 Accept a union of passes only when the recall ceiling is high and the largest
 blocks have been removed. A pass that creates huge blocks is dropped or capped,
 even if it adds a little recall.
+
+`candidate_pairs.tsv` is part of the final submission. The organisers review
+that file and the code that produces it together with the `matching_results.tsv`
+score. Between approaches with a similar F0.5, the smaller candidate set per
+Source 1 entity ranks higher. Blocking must therefore stay small enough to
+score, not only high-recall.
+
+### Measured on 25 Sep 2026
+
+Command: `python scripts/blocking_experiments.py --sample 50000 --max-block 200 --show-misses 20`
+
+50,000 Source 1 entities, all 10,320,219 Source 2/3 targets, 172,263 true pairs.
+Blocks larger than 200 targets were dropped.
+
+| Cumulative union ending at | Recall | Oracle F0.5 | Candidates per entity |
+| --- | ---: | ---: | ---: |
+| `variants_state` | 0.523 | 0.747 | 14 |
+| `name_token_city` | 0.830 | 0.915 | 156 |
+| `house_street` | 0.934 | 0.972 | 190 |
+| full 11-strategy union | 0.966 | 0.987 | 267 |
+
+The full union would be about 590 million candidate pairs on all of train.
+`house_city`, `address_token_state`, and `address_token` add almost no oracle
+F0.5 and add a large number of candidates, so they should stay out of the
+submitted candidate set.
+
+The submitted generator is the cap-50 union of the eight passes ending at
+`house_street`, then the top 50 targets per Source 1 entity scored by
+`token_set_ratio(name) + token_set_ratio(address) + 20 * votes`.
+`house_city`, `address_token_state`, and `address_token` stay out.
+`generate_candidates` implements that recipe (`SUBMITTED_STRATEGIES`,
+`SUBMITTED_MAX_BLOCK = 50`, `SUBMITTED_TOP_K = 50`).
+
+The recipe was frozen on seed 2026 and remeasured on seed 7. Both samples are
+50,000 Source 1 entities against all 10,320,219 targets, with blocks larger
+than 50 dropped.
+
+| Seed | Set | Recall | Oracle F0.5 | Candidates per entity |
+| --- | --- | ---: | ---: | ---: |
+| 2026 | union through `house_street` | 0.918 | 0.964 | 50.4 |
+| 2026 | then top 50 by name + address + votes | 0.900 | 0.954 | 36.6 |
+| 7 | union through `house_street` | 0.919 | 0.965 | 50.6 |
+| 7 | then top 50 by name + address + votes | 0.900 | 0.954 | 36.6 |
+
+The two seeds agree to 0.2 points, so the choice is not an artifact of seed
+2026. The ranked set is the one to submit: about 81 million pairs on full
+train, against 111 million before the top-50 cut and 590 million for the
+cap-200 full union. The cap-200 union through `house_street` stays a
+high-recall reference, not the submitted set.
+
+By country on the seed-7 union, before the top-50 cut: US recall 0.956
+(43 candidates), India recall 0.863 (61 candidates). The remaining misses are
+mostly blank addresses, Indic-script names, or heavy typos. Those need a later
+feature or a deliberately small extra pass, not the broad address-token passes.
+
+### Leave this recipe as it is
+
+- Do not put `house_city`, `address_token_state`, or `address_token` back in.
+- Do not block or merge on `name_core` alone.
+- Do not treat a state or house-number disagreement as an automatic rejection.
+- The drop from 0.919 recall to 0.900 is the top-50 cut. That cut is what
+  keeps the candidate file near 81 million pairs. Keep it.
+
+### Still open inside blocking
+
+`write_candidate_pairs` is still a stub. The submitted `candidate_pairs.tsv`
+must list every Source 1 entity, including entities with no candidates, and
+must be exactly the set `generate_candidates` returns.
 
 ## Stage 3 — Features
 
@@ -140,16 +220,18 @@ rather than from memory.
 | Work | Files | Depends on |
 | --- | --- | --- |
 | Preprocessing | `preprocessing/`, `scripts/preprocess.py` | Done |
-| Blocking | `blocking/`, `notebooks/04_blocking_experiments.ipynb` | Preprocessing merged |
+| Blocking | `blocking/`, `notebooks/04_blocking_experiments.ipynb` | Recipe frozen on `blocking`; writer still open |
 | Features | `features/`, `notebooks/05_model_experiments.ipynb` | Candidate format agreed |
 | Model and threshold | `models/` | Features and entity-level split |
 | Score and submission checks | `evaluation/`, `scripts/` | All of the above |
 
 ## Acceptance checklist
 
-- [ ] Preprocessing fields and the `name_core` restriction are accepted.
-- [ ] Blocking reports recall ceiling, oracle F0.5, and candidate volume by country.
-- [ ] No blocking key is `name_core` alone.
+- [x] Preprocessing fields and the `name_core` restriction are on `main`.
+- [x] Blocking reports recall ceiling, oracle F0.5, and candidate volume by country.
+- [x] No blocking key is `name_core` alone.
+- [ ] Team accepts the frozen cap-50 / top-50 recipe on `blocking`.
+- [ ] `candidate_pairs.tsv` is written from that recipe.
 - [ ] Feature columns and their order are frozen before training.
 - [ ] Threshold is selected on held-out Source 1 entities.
 - [ ] Test files are used only for the final run.

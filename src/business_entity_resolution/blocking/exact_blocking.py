@@ -159,6 +159,12 @@ STRATEGIES = ("name_exact", "core_state", "glued_state", "variants_state",
               "house_street", "house_city", "address_token_state",
               "address_token")
 
+# Frozen after the 50k-entity measurements. The three strategies after
+# house_street add almost no true pairs and many candidates.
+SUBMITTED_STRATEGIES = STRATEGIES[:STRATEGIES.index("house_street") + 1]
+SUBMITTED_MAX_BLOCK = 50
+SUBMITTED_TOP_K = 50
+
 
 def join_blocks(query_rows: np.ndarray, query_keys: pa.Array,
                 target_rows: np.ndarray, target_keys: pa.Array,

@@ -8,8 +8,11 @@ import pyarrow as pa
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from business_entity_resolution.blocking.candidate_generation import (  # noqa: E402
+    generate_candidates,
+)
 from business_entity_resolution.blocking.exact_blocking import (  # noqa: E402
-    STRATEGIES, block_keys, join_blocks,
+    STRATEGIES, SUBMITTED_STRATEGIES, block_keys, join_blocks,
 )
 from business_entity_resolution.preprocessing import preprocess_records  # noqa: E402
 
@@ -67,6 +70,25 @@ def test_wildcard_state_reaches_address_less_targets():
 def test_max_block_drops_oversized_blocks():
     assert pairs_for("name_token_state", max_block=1) >= {("S1-2", "S3-1")}
     assert pairs_for("name_token_state", max_block=0) == set()
+
+
+def test_submitted_recipe_stops_at_house_street_and_ranks_matches():
+    assert SUBMITTED_STRATEGIES[-1] == "house_street"
+    assert "address_token" not in SUBMITTED_STRATEGIES
+    raw_queries = pa.Table.from_pandas(preprocess_records(pd.DataFrame([
+        ("S1-1", "Prime Money Inc", "17560 Ellis Road, Tahlequah, OK", "US"),
+        ("S1-3", "Cafe Lumiere", "12 Rue Victor Hugo, Lyon", "France"),
+    ], columns=["entity_id", "business_name", "business_address", "country"])), preserve_index=False)
+    raw_targets = pa.Table.from_pandas(preprocess_records(pd.DataFrame([
+        ("S2-1", "PRIME MONEY", "TAHLEQUAH, OK, 0017560 ELLIS RD", "US"),
+        ("S2-2", "Café Lumière", "12 rue Victor Hugo, Lyon", "France"),
+        ("S3-9", "Unrelated Shop", "1 Other Road, Paris", "France"),
+    ], columns=["entity_id", "business_name", "business_address", "country"])), preserve_index=False)
+    found = generate_candidates(
+        raw_queries, raw_targets.slice(0, 2), raw_targets.slice(2, 1), top_k=1,
+    )
+    assert found["S1-1"] == ["S2-1"]
+    assert found["S1-3"] == ["S2-2"]
 
 
 def test_unknown_strategy_raises():
