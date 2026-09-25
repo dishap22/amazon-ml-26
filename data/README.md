@@ -1,12 +1,12 @@
 # Data
 
-The competition data is **not committed** — the files are several GB. Each teammate
-copies them in locally from the organisers' `student_resource/` bundle.
+The competition data is **not committed** — the files are several GB. The rest of
+the organiser bundle is in `student_resource/`. Each teammate places the dataset
+locally under `student_resource/dataset/` (that folder is gitignored).
 
 ## Where to put which file
 
-Download/unzip the organisers' bundle so that `student_resource/` sits at the repo
-root (it is gitignored), then copy:
+Put the downloaded TSVs in `student_resource/dataset/`, then copy:
 
 | From `student_resource/`             | To                             |
 | ------------------------------------ | ------------------------------ |
