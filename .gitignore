@@ -1,5 +1,5 @@
-# Organiser-provided bundle, each teammate downloads it themselves
-student_resource/
+# Competition dataset (several GB). Keep locally; do not commit.
+student_resource/dataset/
 
 # Competition data 
 data/train/*.tsv

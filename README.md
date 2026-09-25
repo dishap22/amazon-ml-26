@@ -33,8 +33,9 @@ pip install -r requirements.txt
 
 ### Get the data
 
-The TSVs are gitignored (several GB). Download the organisers' `student_resource/`
-bundle, unzip it at the repo root, then:
+The organiser README, documentation template, and submission validator live in
+`student_resource/`. The dataset TSVs are gitignored (several GB). Drop them into
+`student_resource/dataset/`, then:
 
 ```bash
 cp student_resource/dataset/train/*.tsv data/train/
@@ -59,6 +60,7 @@ src/business_entity_resolution/
 ├── evaluation/         evaluate.py   (macro F_0.5)
 └── pipeline.py         shared load → normalise → block → featurise → match → write
 
+student_resource/       organiser README, docs, and validator (dataset/ is gitignored)
 scripts/                train.py, predict.py, validate_submission.py (organiser-provided)
 notebooks/              01 data · 02 names · 03 addresses · 04 blocking · 05 models
 data/                   train/ and test/ TSVs (gitignored — see data/README.md)
