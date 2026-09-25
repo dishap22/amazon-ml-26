@@ -11,6 +11,9 @@ and how many passes found the pair.
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
 import numpy as np
 import pyarrow as pa
 
@@ -115,10 +118,30 @@ def write_candidate_pairs(pairs, path) -> None:
     """Write candidate_pairs.tsv — one row per Source 1 entity, comma-joined IDs.
 
     Every Source 1 entity needs a row, including those with no candidates.
+    Rank order from ``generate_candidates`` is preserved. Duplicate IDs in one
+    list are written once.
     """
-    raise NotImplementedError
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    with temporary.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write("source1_entity_id\tcandidate_entity_ids\n")
+        for source_id, candidates in pairs.items():
+            seen: list[str] = []
+            seen_ids: set[str] = set()
+            for candidate in candidates:
+                if candidate not in seen_ids:
+                    seen.append(candidate)
+                    seen_ids.add(candidate)
+            handle.write(f"{source_id}\t{','.join(seen)}\n")
+    os.replace(temporary, path)
 
 
 def recall_ceiling(pairs, ground_truth) -> float:
     """Fraction of true matches present in the candidate set. Diagnostic only."""
-    raise NotImplementedError
+    true_pairs = covered = 0
+    for source_id, actual in ground_truth.items():
+        chosen = set(pairs.get(source_id, ()))
+        true_pairs += len(actual)
+        covered += len(chosen & set(actual))
+    return covered / max(true_pairs, 1)

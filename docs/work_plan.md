@@ -1,8 +1,8 @@
 # Work plan — agree before the next stage
 
-Status: **blocking recipe is frozen on `blocking` and waiting for team
-acceptance.** Preprocessing is already on `main`. Features and the model have
-not started. Please comment on this file before those stages begin.
+Status: **pairwise features are being built on `sathvika/features`.** That
+branch starts from the frozen blocking recipe on `blocking`. Preprocessing is
+on `main`. The model has not started.
 
 The scored output is `matching_results.tsv`. The metric is macro F0.5 over
 every Source 1 entity, including singletons. A false merge hurts about twice
@@ -30,8 +30,8 @@ match.
 | Data loading and macro F0.5 evaluation | Disha | Done on `main` |
 | Name and address preprocessing | Sathvika | Done on `main` |
 | Blocking recipe | Blocking teammates | Measured and wired on `blocking`; accept before features |
-| `candidate_pairs.tsv` writer | Blocking teammates | Not written yet |
-| Pairwise features | Open | Not started. This is the next stage |
+| `candidate_pairs.tsv` writer | Sathvika | Implemented on `sathvika/features`; full file not generated yet |
+| Pairwise features | Sathvika | Column order frozen on `sathvika/features`; not yet measured |
 | Matcher and threshold | Open | Not started |
 | Test prediction, validation, write-up, zip | Whole team | Not started |
 
@@ -173,25 +173,37 @@ feature or a deliberately small extra pass, not the broad address-token passes.
 
 ### Still open inside blocking
 
-`write_candidate_pairs` is still a stub. The submitted `candidate_pairs.tsv`
-must list every Source 1 entity, including entities with no candidates, and
-must be exactly the set `generate_candidates` returns.
+`write_candidate_pairs` now writes `candidate_pairs.tsv` from the ranked
+candidate map: one row per Source 1 entity, empty when there are no
+candidates, rank order kept. The full train file is not generated yet.
 
 ## Stage 3 — Features
 
-Build one feature row per candidate pair. Column order must be identical in
-training and prediction.
+In progress on `sathvika/features`. One row per candidate pair. Missing
+comparisons are empty values, not zeros. A zero means both sides were present
+and disagreed, including an Andhra Pradesh versus Telangana state pair or a
+different house number. France still passes through: no state and no postal
+code means those features stay missing.
 
-Name features: exact `name_norm`, exact `name_core`, token overlap, character
-edit similarity, and whether the legal suffix agrees. Missing names stay
-missing rather than scoring zero.
+`FEATURE_COLUMNS`, in this order:
 
-Address features: token overlap, house-number agreement, state agreement,
-city agreement, and an explicit missing-address flag. Compare components
-separately. Do not require the whole address string to match.
+1. `name_exact`
+2. `name_core_exact`
+3. `name_jaccard`
+4. `name_levenshtein`
+5. `name_suffix_agree`
+6. `name_rare_overlap`
+7. `name_either_missing`
+8. `addr_jaccard`
+9. `addr_house_agree`
+10. `addr_state_agree`
+11. `addr_city_agree`
+12. `addr_postal_agree`
+13. `addr_either_missing`
 
-Rare shared tokens count more than common words such as `services`, `center`,
-`road`, or `main`.
+`name_rare_overlap` uses token weights fit on train names only. Until that
+fit is run, the column stays missing. Do not add or reorder columns after
+training starts.
 
 ## Stage 4 — Model and threshold
 
@@ -231,8 +243,8 @@ rather than from memory.
 - [x] Blocking reports recall ceiling, oracle F0.5, and candidate volume by country.
 - [x] No blocking key is `name_core` alone.
 - [ ] Team accepts the frozen cap-50 / top-50 recipe on `blocking`.
-- [ ] `candidate_pairs.tsv` is written from that recipe.
-- [ ] Feature columns and their order are frozen before training.
+- [x] `write_candidate_pairs` writes one row per Source 1 entity from that recipe.
+- [x] Feature columns and their order are frozen in `FEATURE_COLUMNS`.
 - [ ] Threshold is selected on held-out Source 1 entities.
 - [ ] Test files are used only for the final run.
 - [ ] Both output files pass `scripts/validate_submission.py`.

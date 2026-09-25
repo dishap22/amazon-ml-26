@@ -9,7 +9,7 @@ import pyarrow as pa
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from business_entity_resolution.blocking.candidate_generation import (  # noqa: E402
-    generate_candidates,
+    generate_candidates, recall_ceiling, write_candidate_pairs,
 )
 from business_entity_resolution.blocking.exact_blocking import (  # noqa: E402
     STRATEGIES, SUBMITTED_STRATEGIES, block_keys, join_blocks,
@@ -89,6 +89,22 @@ def test_submitted_recipe_stops_at_house_street_and_ranks_matches():
     )
     assert found["S1-1"] == ["S2-1"]
     assert found["S1-3"] == ["S2-2"]
+
+
+def test_candidate_file_keeps_every_source1_row_and_rank_order(tmp_path=None):
+    from pathlib import Path
+    import tempfile
+    pairs = {"S1-1": ["S3-2", "S2-1", "S2-1"], "S1-2": []}
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "candidate_pairs.tsv"
+        write_candidate_pairs(pairs, path)
+        text = path.read_text(encoding="utf-8")
+    assert text == (
+        "source1_entity_id\tcandidate_entity_ids\n"
+        "S1-1\tS3-2,S2-1\n"
+        "S1-2\t\n"
+    )
+    assert recall_ceiling(pairs, {"S1-1": {"S2-1", "S9-9"}, "S1-2": set()}) == 0.5
 
 
 def test_unknown_strategy_raises():
