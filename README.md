@@ -228,7 +228,8 @@ methodology, blocking strategy, model architecture and feature engineering, resu
 error analysis. Writing it at the end from memory is how details get lost.
 The detailed preprocessing evidence, decisions, validation metrics, and chronological
 change log live in [docs/preprocessing.md](docs/preprocessing.md); update it in the same
-commit as every preprocessing change.
+commit as every preprocessing change. The stage-by-stage plan for team agreement is
+[docs/work_plan.md](docs/work_plan.md).
 
 ---
 
