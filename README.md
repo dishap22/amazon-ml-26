@@ -21,15 +21,36 @@ predict any match for it. False merges hurt roughly twice as much as missed matc
 
 ## Setup
 
+Everyone works inside a virtual environment named `.venv` at the repo root. It is
+gitignored, so each teammate creates their own. Use **Python 3.11 or 3.12** — the
+pinned `numpy`/`pandas` versions do not build on 3.9.
+
 ```bash
-git clone <repo-url>
+git clone git@github.com:dishap22/amazon-ml-26.git
 cd amazon-ml-26
 
-python -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
+python3.12 -m venv .venv           # or python3.11
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
 
+pip install --upgrade pip
 pip install -r requirements.txt
 ```
+
+Activate the venv (`source .venv/bin/activate`) every time you open a new terminal
+before running scripts or notebooks. Your prompt should show `(.venv)`.
+
+### Adding a dependency
+
+`requirements.txt` is the single source of truth for the environment — the organisers
+reproduce our results from it. Whenever you `pip install` something new:
+
+1. Install it inside the activated venv: `pip install <package>`
+2. Add it to `requirements.txt` **with the exact version** pip installed
+   (`pip show <package>` prints it), e.g. `jellyfish==1.1.0`
+3. Commit `requirements.txt` in the same commit as the code that uses it
+
+When you pull and `requirements.txt` has changed, run `pip install -r requirements.txt`
+again.
 
 ### Get the data
 
