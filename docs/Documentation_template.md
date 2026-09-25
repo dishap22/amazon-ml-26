@@ -14,7 +14,24 @@
 ## 2. Methodology
 
 ### 2.1 Problem Analysis
-*Key insights discovered during EDA — noise patterns, address variations, missing fields, etc.*
+
+Train-only EDA found that raw exact equality is rare: 4.63% for names and about
+2% for addresses among known matched pairs. Noise includes legal-suffix
+variation, punctuation/case/accents, websites and DBA names, typos, Indic
+scripts, reordered or missing address components, state code/full/native-script
+forms, mutated house numbers, missing units, and literal placeholder values.
+About 26% of Source 2/3 records are unmatched hard negatives, so aggressive
+normalization can cause costly false merges.
+
+Preprocessing is non-destructive: raw fields are retained and multiple
+comparison views are appended. Names retain the full canonical name and legal
+suffix alongside a lossy core. Addresses are parsed with separate US and India
+rules plus an unknown-country fallback. State and house-number disagreement are
+features, not hard rejection rules.
+
+Detailed evidence, external methodology review, decisions, implementation,
+metrics, tests, and chronological change log:
+[preprocessing.md](preprocessing.md).
 
 ### 2.2 Solution Strategy
 *Outline your high-level approach.*

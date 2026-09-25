@@ -90,8 +90,8 @@ artifacts/              trained model files (gitignored)
 docs/                   Documentation_template.md — the methodology write-up we submit
 ```
 
-Every module is currently a **stub**: docstrings and signatures that raise
-`NotImplementedError`. They define the interfaces so we can work in parallel.
+Name and address preprocessing is implemented. The other modules are still
+stubs: docstrings and signatures that raise `NotImplementedError`.
 
 ---
 
@@ -106,6 +106,46 @@ load TSVs → normalise names + addresses → blocking → candidate pairs
 python scripts/train.py   --data-dir data/train --model-out artifacts/matcher.pkl
 python scripts/predict.py --data-dir data/test  --output-dir output
 ```
+
+### Run preprocessing
+
+Preprocessing is implemented on `sathvika/preprocessing`. It does not replace the
+original name or address. It writes extra columns into gitignored parquet files.
+Run it from the repository root with the virtual environment activated. The
+training TSVs must already be in `data/train/`.
+
+```bash
+git fetch origin
+git checkout sathvika/preprocessing
+git pull origin sathvika/preprocessing
+
+python scripts/preprocess.py --data-dir data/train --split train
+```
+
+This takes about 15 minutes and creates:
+
+```text
+data/cache/train/preprocessed_source1.parquet
+data/cache/train/preprocessed_source2.parquet
+data/cache/train/preprocessed_source3.parquet
+```
+
+Blocking should use `name_norm`, `name_core`, `legal_suffix`, `name_glued`,
+`state`, `house_number`, `city`, and `address_norm`. Do not block on
+`name_core` alone: many different businesses share that shortened name.
+The same command with `--split test` is for later scoring only. Test data was
+not used to design the rules.
+
+Check the cleaning tests before relying on a change:
+
+```bash
+python tests/test_normalize_names.py
+python tests/test_normalize_addresses.py
+python tests/test_preprocess_records.py
+```
+
+Evidence, field definitions, and the change log are in
+[docs/preprocessing.md](docs/preprocessing.md).
 
 ### Validate before uploading
 
@@ -186,6 +226,10 @@ Alongside leaderboard uploads of `matching_results.tsv`, we submit one zip:
 Fill in [docs/Documentation_template.md](docs/Documentation_template.md) as we go —
 methodology, blocking strategy, model architecture and feature engineering, results and
 error analysis. Writing it at the end from memory is how details get lost.
+The detailed preprocessing evidence, decisions, validation metrics, and chronological
+change log live in [docs/preprocessing.md](docs/preprocessing.md); update it in the same
+commit as every preprocessing change. The stage-by-stage plan for team agreement is
+[docs/work_plan.md](docs/work_plan.md).
 
 ---
 
