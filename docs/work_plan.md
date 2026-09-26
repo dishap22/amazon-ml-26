@@ -1,8 +1,10 @@
 # Work plan — agree before the next stage
 
-Status: **pairwise features are being built on `sathvika/features`.** That
-branch starts from the frozen blocking recipe on `blocking`. Preprocessing is
-on `main`. The model has not started.
+Status: **pairwise features and a first matcher are on `sathvika/features`.**
+`features-fixes` adds two fixes on top of it: saved token weights and an
+honest holdout score. That work starts from the frozen blocking recipe on
+`blocking`. Preprocessing is on `main`. Nothing can write a test submission
+yet. The open items from the features review are listed under Stage 4.
 
 The scored output is `matching_results.tsv`. The metric is macro F0.5 over
 every Source 1 entity, including singletons. A false merge hurts about twice
@@ -32,8 +34,9 @@ match.
 | Blocking recipe | Blocking teammates | Measured and wired on `blocking`; accept before features |
 | `candidate_pairs.tsv` writer | Sathvika | Implemented on `sathvika/features`; full file not generated yet |
 | Pairwise features | Sathvika | Column order frozen on `sathvika/features`; not yet measured |
-| Matcher and threshold | Sathvika | First holdout on `sathvika/features`; not the full train fit |
-| Test prediction, validation, write-up, zip | Whole team | Not started |
+| Matcher and threshold | Sathvika, Disha | 20k-sample holdout on `features-fixes`; not the full train fit |
+| Test prediction (`predict.py`, `run_pipeline`) | Open | Stubs. No submission can be written yet |
+| Validation, write-up, zip | Whole team | Not started |
 
 Preprocessing details, fields, and measurements:
 [preprocessing.md](preprocessing.md).
@@ -201,27 +204,46 @@ code means those features stay missing.
 12. `addr_postal_agree`
 13. `addr_either_missing`
 
-`name_rare_overlap` uses token weights fit on train names only. Until that
-fit is run, the column stays missing. Do not add or reorder columns after
-training starts.
+`name_rare_overlap` uses token weights fit on the training entities' names.
+The weights are saved inside the matcher file. Prediction must build features
+with `matcher.token_weights`. Without them the column is all missing and
+holdout macro F0.5 falls from 0.880 to 0.805. Loading a matcher file saved
+without weights raises an error. Do not add or reorder columns after training
+starts.
 
 ## Stage 4 — Model and threshold
 
 The classifier is XGBoost (`xgboost==2.1.2`, Apache-2.0). It is fit only on
 candidate pairs of the training entities. Token weights use those entities'
-names only. The threshold maximises macro F0.5 on held-out Source 1 entities.
-A higher threshold wins a tie. Predicting nothing for a singleton stays possible.
+names only, and are saved with the model. The saved threshold maximises macro
+F0.5 on every held-out Source 1 entity. A higher threshold wins a tie.
+Predicting nothing for a singleton stays possible.
+
+The reported score does not reuse the entities that chose the threshold. The
+held-out entities are split in two, and each half is decided at the threshold
+tuned on the other half (`cross_fit_decisions`). The in-sample score is
+printed next to it for comparison.
 
 Command: `python scripts/train.py --sample 20000 --seed 42`
 
-20,000 Source 1 entities, all Source 2/3 targets, 16,000 fit / 4,000 holdout,
-730,456 candidate pairs. Threshold 0.59. Holdout macro F0.5 **0.880**
-(India 0.809, US 0.926). Pair precision 0.961, pair recall 0.782. Most of the
-lost score is partial overlap, then a match predicted empty. 28 of 233
-holdout singletons were given a false match.
+Measured on 26 Sep 2026 on `features-fixes`: 20,000 Source 1 entities, all
+Source 2/3 targets, 16,000 fit / 4,000 holdout.
 
-This is a sample, not the model to submit. The oracle ceiling on the same
-candidate recipe was about 0.954, so the matcher is leaving score on the table.
+| Holdout macro F0.5 | Overall | India | US |
+| --- | ---: | ---: | ---: |
+| Each half at the other half's threshold (reported) | **0.878** | 0.809 | 0.923 |
+| Threshold chosen on the same entities (in-sample) | 0.880 | 0.814 | 0.922 |
+
+Pair precision 0.954, pair recall 0.789. Of the score lost, 0.081 is
+partially matched entities, 0.033 is matched entities predicted empty, and
+0.008 is singletons given a false match (33 of 233).
+
+The saved threshold was 0.48. The two halves chose 0.58 and 0.50, and an
+earlier run chose 0.59. The score is flat across that range, so tuning the
+threshold will not recover much. The gap to the 0.954 oracle ceiling has to
+come from features and the model.
+
+This is a sample, not the model to submit.
 
 The full Source 1 fit writes one parquet chunk per batch of entities, then
 XGBoost reads the training rows from those files. Run it on a machine with
@@ -232,6 +254,43 @@ python scripts/train.py --sample 0 --chunk-size 20000 --seed 42 --cache-dir /pat
 ```
 
 Upload only the four preprocessed train files. Test files stay closed.
+
+### Open items from the features review
+
+Most important first. Tick an item in the commit that fixes it.
+
+- [x] Save the token weights with the matcher (`features-fixes`).
+- [x] Report the holdout score at thresholds the scored entities did not
+  choose (`features-fixes`).
+- [ ] Write `scripts/predict.py`, `run_pipeline`, and `write_matching_results`.
+  The matching writer needs `newline="
+"`, like the candidate writer.
+- [ ] Check in both writers that every key is a Source 1 ID of the split and
+  every listed ID is a Source 2/3 ID.
+- [ ] Build the target blocking keys once instead of once per chunk. Today each
+  chunk re-keys all 10.3M Source 2/3 records.
+- [ ] Compute features column-wise instead of a Python loop with two lookups
+  per pair. At about 4 minutes per 20k chunk, full train is 6+ hours.
+- [ ] Vectorise the threshold search (95 Python passes over every holdout pair).
+- [ ] Train on more than the 20k default sample once the above is fast.
+- [ ] France: mask state, city, and postal code on some training pairs, and
+  decide where the IDF weights are fit. Fitting them on the scored split's own
+  names needs a team decision because it reads test names.
+- [ ] Add features: character n-gram TF-IDF, `token_set_ratio`, the glued name,
+  DBA variants, fuzzy house number, and candidate context (rank, blocking
+  votes, similarity to the entity's other strong candidates).
+- [ ] Drop `name_either_missing`. Names are never empty, so it has zero importance.
+- [ ] Keep one feature implementation. `name_feature_vector` and
+  `address_feature_vector` are tested; `_name_features` and
+  `address_features_from_records` are trained on. `_text` and `_field` are
+  duplicates.
+- [ ] Rename `name_levenshtein`. It is `fuzz.ratio` (Indel), not Levenshtein.
+- [ ] Decide how `name_suffix_agree` scores one side without a suffix. Today
+  it counts as a disagreement.
+- [ ] Save the booster with XGBoost's `save_model` instead of pickle.
+- [ ] Measure the rule that one Source 2/3 record matches only one Source 1
+  entity. It changed nothing on 20k entities; it needs all of Source 1
+  blocked at once.
 
 ## Stage 5 — Test run and submission
 
@@ -264,6 +323,8 @@ rather than from memory.
 - [ ] Team accepts the frozen cap-50 / top-50 recipe on `blocking`.
 - [x] `write_candidate_pairs` writes one row per Source 1 entity from that recipe.
 - [x] Feature columns and their order are frozen in `FEATURE_COLUMNS`.
-- [ ] Threshold is selected on held-out Source 1 entities.
+- [x] Threshold is selected on held-out Source 1 entities, and the reported
+  score uses entities that did not choose it.
+- [x] The matcher file holds everything prediction needs to rebuild features.
 - [ ] Test files are used only for the final run.
 - [ ] Both output files pass `scripts/validate_submission.py`.
