@@ -83,7 +83,35 @@ def _take(arr: pa.Array, rows: np.ndarray) -> pa.Array:
 STATE_STRATEGIES = {"core_state", "glued_state", "variants_state",
                     "name_token_state", "name_prefix_state",
                     "address_token_state", "address_token_state_num",
-                    "house_street", "house_street_num", "house_city"}
+                    "house_street", "house_street_num", "house_city",
+                    "phonetic_state"}
+
+
+def _coarsen(skeleton: pa.Array, latin: bool) -> pa.Array:
+    if latin:
+        skeleton = pc.replace_substring(skeleton, "ch", "C")
+    skeleton = pc.replace_substring_regex(skeleton, r"([bcdfgjklmnpqrstvwxyzC])h", r"\1")
+    swaps = (("c", "k"), ("C", "c")) if latin else ()
+    for old, new in swaps + (("x", "ks"), ("q", "k"), ("z", "j"), ("w", "v"), ("f", "p")):
+        skeleton = pc.replace_substring(skeleton, old, new)
+    for letter in "bcdgjklmnprstvy":
+        skeleton = pc.replace_substring_regex(skeleton, letter + "{2,}", letter)
+    return skeleton
+
+
+def coarse_skeleton(table: pa.Table) -> pa.Array:
+    """`name_phonetic_skeleton` with spellings that differ between scripts merged.
+
+    Latin skeletons keep aspiration and English spellings that Indic ones do
+    not: "Sharma" gives `shrm`, शर्मा gives `srm`. Dropping an `h` after a
+    consonant and mapping x/ks, q/k, z/j, w/v, f/p makes them agree. A Latin
+    lone `c` is usually a k sound (Medical) and becomes `k`, while Latin `ch`
+    and an Indic `c` (च) both stay `c`. Empty skeletons (Tamil, Malayalam)
+    stay null, so they emit no key.
+    """
+    skeleton = _col(table, "name_phonetic_skeleton")
+    latin = pc.fill_null(pc.equal(_col(table, "name_script"), "latin"), False)
+    return pc.if_else(latin, _coarsen(skeleton, True), _coarsen(skeleton, False))
 
 
 def _keys(table: pa.Table, strategy: str,
@@ -108,6 +136,9 @@ def _keys(table: pa.Table, strategy: str,
         keys = _join(_take(country, rows), _take(state, rows),
                      pc.list_flatten(lists))
         return rows, keys
+    elif strategy == "phonetic_state":
+        # Bridges names written in different scripts (Aditya / आदित्य).
+        keys = _join(country, state, coarse_skeleton(table))
     elif strategy == "name_token_state":
         # Token blocking: share any non-trivial name-core token within a state.
         rows, toks = _tokens(_col(table, "name_core"), 3, NAME_STOPWORDS, False)
@@ -185,9 +216,9 @@ STRATEGIES = ("name_exact", "core_state", "glued_state", "variants_state",
               "address_token",
               # Experimental; see their branches in `_keys`.
               "house_street_num", "address_token_state_num",
-              "glued", "name_token_house")
+              "glued", "name_token_house", "phonetic_state")
 
-# All 15, re-measured on 2026-09-26 (docs/blocking.md). Strategies that add
+# All 16, re-measured on 2026-09-26 (docs/blocking.md). Strategies that add
 # almost no new pairs still add blocking votes, which keep true pairs above
 # the top-K cut. Spelled out rather than taken from STRATEGIES, so a new
 # experimental strategy cannot change what gets submitted.
@@ -196,7 +227,7 @@ SUBMITTED_STRATEGIES = ("name_exact", "core_state", "glued_state",
                         "name_prefix_state", "name_token_city", "house_street",
                         "house_city", "address_token_state", "address_token",
                         "house_street_num", "address_token_state_num",
-                        "glued", "name_token_house")
+                        "glued", "name_token_house", "phonetic_state")
 SUBMITTED_MAX_BLOCK = 50
 SUBMITTED_TOP_K = 50
 

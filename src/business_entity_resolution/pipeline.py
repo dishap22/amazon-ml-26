@@ -109,7 +109,7 @@ def run_pipeline(
     columns = [
         "entity_id", "country", "name_norm", "name_core", "name_glued", "name_variants",
         "legal_suffix", "address_norm", "house_number", "city", "state", "postal_code",
-        "address_missing",
+        "address_missing", "name_script", "name_phonetic_skeleton",
     ]
     source1 = pq.read_table(cache_dir / "preprocessed_source1.parquet", columns=columns)
     source2 = pq.read_table(cache_dir / "preprocessed_source2.parquet", columns=columns)

@@ -41,7 +41,7 @@ from business_entity_resolution.models.train import (  # noqa: E402
 READ_COLUMNS = [
     "entity_id", "country", "name_norm", "name_core", "name_glued", "name_variants",
     "legal_suffix", "address_norm", "house_number", "city", "state", "postal_code",
-    "address_missing",
+    "address_missing", "name_script", "name_phonetic_skeleton",
 ]
 FEATURE_FIELDS = [
     "entity_id", "country", "name_norm", "name_core", "legal_suffix",

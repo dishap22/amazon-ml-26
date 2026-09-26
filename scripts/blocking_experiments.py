@@ -44,6 +44,9 @@ import pyarrow.parquet as pq
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from business_entity_resolution.blocking.candidate_generation import (  # noqa: E402
+    rank_scores,
+)
 from business_entity_resolution.blocking.exact_blocking import (  # noqa: E402
     STRATEGIES, block_keys, join_blocks,
 )
@@ -51,7 +54,8 @@ from business_entity_resolution.pipeline import read_tsv  # noqa: E402
 
 COLUMNS = ["entity_id", "country", "business_name", "business_address",
            "name_norm", "name_core", "name_glued", "name_variants", "state",
-           "house_number", "city", "address_norm", "name_script"]
+           "house_number", "city", "address_norm", "name_script",
+           "name_phonetic_skeleton"]
 SHIFT = np.int64(1 << 24)  # target row < 2**24, so q*SHIFT+t is unique
 METRICS = ["recall", "oracle_f05", "mean", "p50", "p99", "max", "pq", "rr"]
 CSV_FIELDS = ["run", "seed", "sample", "max_block", "kind", "label"] + METRICS
@@ -190,7 +194,8 @@ def prune_report(ks, union, per_pass, queries, targets, gt_codes, gq, n,
     Scores compared:
       votes      how many blocking passes produced the pair (meta-blocking)
       name       rapidfuzz token_set_ratio on name_norm
-      name+addr  name + token_set_ratio on address_norm + 20 * votes
+      name+addr  the submitted ranking, `rank_scores`: name + address + 20 *
+                 votes, with skeleton similarity for cross-script names
     """
     codes, votes = np.unique(np.concatenate(per_pass), return_counts=True)
     assert len(codes) == len(union), "vote counts are not aligned with the union"
@@ -198,13 +203,13 @@ def prune_report(ks, union, per_pass, queries, targets, gt_codes, gq, n,
 
     t1 = time.perf_counter()
     name = score_pairs(queries, targets, q, t, "name_norm", chunk)
-    addr = score_pairs(queries, targets, q, t, "address_norm", chunk)
+    submitted = rank_scores(queries, targets, q, t, votes, chunk=chunk)
     print(f"\nPruning the union to top K per entity "
           f"[scored {len(union):,} pairs in {time.perf_counter() - t1:.0f}s]\n"
           + HEADER)
     for label, score in (("votes", votes.astype(np.float32)),
                          ("name", name),
-                         ("name+addr", name + addr + 20.0 * votes)):
+                         ("name+addr", submitted)):
         order = np.lexsort((-score, q))  # by entity, best score first
         rank = np.empty(len(q), np.int64)
         starts = np.r_[0, np.flatnonzero(np.diff(q[order])) + 1]

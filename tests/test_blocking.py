@@ -10,10 +10,12 @@ import pyarrow as pa
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from business_entity_resolution.blocking.candidate_generation import (  # noqa: E402
-    build_target_index, generate_candidates, recall_ceiling, write_candidate_pairs,
+    build_target_index, generate_candidates, rank_scores, recall_ceiling,
+    write_candidate_pairs,
 )
 from business_entity_resolution.blocking.exact_blocking import (  # noqa: E402
-    STATE_STRATEGIES, STRATEGIES, SUBMITTED_STRATEGIES, block_keys, join_blocks,
+    STATE_STRATEGIES, STRATEGIES, SUBMITTED_STRATEGIES, block_keys, coarse_skeleton,
+    join_blocks,
 )
 from business_entity_resolution.preprocessing import preprocess_records  # noqa: E402
 
@@ -65,7 +67,7 @@ def test_every_strategy_runs():
 
 
 def test_strategy_list_is_unique_and_covers_the_submission():
-    assert len(STRATEGIES) == len(set(STRATEGIES)) == 15
+    assert len(STRATEGIES) == len(set(STRATEGIES)) == 16
     assert set(SUBMITTED_STRATEGIES) <= set(STRATEGIES)
 
 
@@ -265,6 +267,52 @@ def test_candidate_file_keeps_every_source1_row_and_rank_order(tmp_path=None):
         "S1-2\t\n"
     )
     assert recall_ceiling(pairs, {"S1-1": {"S2-1", "S9-9"}, "S1-2": set()}) == 0.5
+
+
+def test_coarse_skeleton_bridges_latin_and_indic_spellings():
+    records = table([
+        ("S2-1", "Sharma Medical Stores", "", "India"),
+        ("S2-2", "शर्मा मेडिकल स्टोर्स", "", "India"),
+        ("S2-3", "Chandra Traders", "", "India"),
+        ("S2-4", "चंद्र ट्रेडर्स", "", "India"),
+        ("S2-5", "முருகன் ஸ்டோர்ஸ்", "", "India"),
+    ])
+    skeletons = coarse_skeleton(records).to_pylist()
+    assert skeletons[0] == skeletons[1]
+    # Latin "ch" and Devanagari च agree; a Latin lone c would have become k.
+    assert skeletons[2] == skeletons[3]
+    # Tamil has no skeleton, so it emits no phonetic key.
+    assert skeletons[4] is None
+
+
+def test_phonetic_state_pairs_a_name_across_scripts_in_one_state():
+    queries = table([("S1-7", "Aditya Traders", "12 MG Road, Lucknow, Uttar Pradesh", "India")])
+    targets = table([
+        ("S2-7", "आदित्य ट्रेडर्स", "Lucknow, Uttar Pradesh", "India"),
+        ("S2-8", "आदित्य ट्रेडर्स", "Patna, Bihar", "India"),
+    ])
+    found = pairs_for("phonetic_state", queries=queries, targets=targets)
+    assert ("S1-7", "S2-7") in found
+    assert ("S1-7", "S2-8") not in found
+    assert ("S1-7", "S2-7") not in pairs_for("name_exact", queries=queries, targets=targets)
+
+
+def test_ranking_compares_skeletons_only_across_scripts():
+    from rapidfuzz import fuzz
+    queries = table([
+        ("S1-1", "Aditya Traders", "", "India"),
+        ("S1-2", "Rama Stores", "", "India"),
+    ])
+    targets = table([
+        ("S2-1", "आदित्य ट्रेडर्स", "", "India"),
+        ("S2-2", "Ramu Stores", "", "India"),
+    ])
+    scores = rank_scores(queries, targets, [0, 1], [0, 1], [0, 0])
+    # Cross-script: identical skeletons, where name_norm similarity is 0.
+    assert scores[0] == 100
+    # Same script: Rama and Ramu share a skeleton, but the name score is kept.
+    expected = fuzz.token_set_ratio("rama stores", "ramu stores")
+    assert expected < 100 and abs(scores[1] - expected) < 1e-3
 
 
 def test_unknown_strategy_raises():

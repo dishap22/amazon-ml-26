@@ -56,6 +56,7 @@ recall while dragging in look-alikes loses us points.
    │   name_token_city                                        │
    │                                                          │
    │   crossed: name_token_house (name word + house number)   │
+   │   phonetic: phonetic_state (coarse skeleton + state)     │
    └────────────────────────────┬─────────────────────────────┘
                                 │
               3. union + de-duplicate, counting how many
@@ -65,7 +66,8 @@ recall while dragging in look-alikes loses us points.
                  (dropped whole, not sub-split)
                                 │
               5. rank: name + address token_set_ratio
-                 + 20 × votes; keep top K per entity
+                 + 20 × votes (cross-script names compare
+                 phonetic skeletons); keep top K per entity
                                 │
                                 ├──► candidate_pairs.tsv     (scored)
                                 │
@@ -74,28 +76,55 @@ recall while dragging in look-alikes loses us points.
 
 ## The recipe: what is built, and what is submitted
 
-**`STRATEGIES` holds 15 keys, and `SUBMITTED_STRATEGIES` names all 15.**
+**`STRATEGIES` holds 16 keys, and `SUBMITTED_STRATEGIES` names all 16.**
 `SUBMITTED_MAX_BLOCK = 50`, `SUBMITTED_TOP_K = 50`. These are the defaults of
 `generate_candidates()`, spelled out rather than taken from `STRATEGIES`, so a
 new experimental key cannot change the submission.
 
+Candidates are ranked by `rank_scores()` in `candidate_generation.py`:
+`token_set_ratio(name) + token_set_ratio(address) + 20 × votes`. When the two
+names are in different scripts and both have a phonetic skeleton, the name
+part is `fuzz.ratio` of their coarse skeletons instead (`coarse_skeleton()`
+in `exact_blocking.py`). Same-script pairs are scored as before.
+
 Measured on 2026-09-26 with the 2026-09-26 preprocessing: 50,000 Source 1
-entities against all 10.3M Source 2/3 records, cap 50, ranked by name +
-address + votes, two seeds (2026 / 7):
+entities against all 10.3M Source 2/3 records, cap 50, two seeds (2026 / 7):
 
 | Setup | Recall | Oracle F₀.₅ | Candidates per entity |
 | --- | ---: | ---: | ---: |
-| union of all 15 | 0.958 / 0.958 | 0.984 / 0.984 | 79.3 / 79.3 |
-| top 20 | 0.920 / 0.921 | 0.965 / 0.966 | 19.6 / 19.6 |
-| top 30 | 0.930 / 0.930 | 0.970 / 0.970 | 28.8 / 28.8 |
-| **top 50 (submitted)** | **0.943 / 0.943** | **0.977 / 0.976** | **45.1 / 45.1** |
+| union of all 16 | 0.962 / 0.963 | 0.986 / 0.986 | 80.1 / 80.1 |
+| **top 20** | **0.946 / 0.946** | **0.980 / 0.980** | **19.6 / 19.6** |
+| top 30 | 0.951 / 0.951 | 0.982 / 0.981 | 28.8 / 28.8 |
+| top 50 (submitted for now) | 0.957 / 0.957 | 0.984 / 0.983 | 45.2 / 45.2 |
+| 15 keys, name-only ranking, top 50 | 0.943 / 0.943 | 0.977 / 0.976 | 45.1 / 45.1 |
 | earlier 8-key recipe, top 50 (seed 2026) | 0.904 | 0.956 | 37.3 |
 
 - The two seeds agree to 0.1 points.
-- Union recall by country: India 0.926, US 0.979 (seed 2026).
-- K is 50 only until the matcher is trained on these candidates and scored at
-  K = 20, 30, and 50. Pick K by real holdout macro F₀.₅. Top 20 already beats
-  the earlier recipe with about half the list.
+- Union recall by country: India 0.936, US 0.980 (seed 2026).
+- **Top 20 now beats the previous top 50** at less than half the list. K stays
+  at 50 only until the matcher is trained on these candidates and scored at
+  K = 20, 30, and 50. Pick K by real holdout macro F₀.₅.
+
+What the two cross-script changes add, seed 2026 (seed 7 agrees to 0.1 points):
+
+| Recall after the cut | Top 20 | Top 30 | Top 50 |
+| --- | ---: | ---: | ---: |
+| 15 keys, name-only ranking | 0.920 | 0.930 | 0.943 |
+| 15 keys, skeleton ranking for cross-script pairs | 0.942 | 0.947 | 0.953 |
+| 16 keys (+ `phonetic_state`), skeleton ranking | **0.946** | 0.951 | 0.957 |
+| Cross-script true pairs only: first row → last row | 0.42 → 0.77 | 0.50 → 0.78 | 0.62 → 0.80 |
+| India: first row → last row | 0.845 → 0.910 | 0.865 → 0.918 | 0.893 → 0.925 |
+
+- Before the fix, blocking found 77% of cross-script true pairs but the
+  top-20 cut kept only 42%: `token_set_ratio` scores "Aditya Traders" against
+  "आदित्य ट्रेडर्स" at 0, so same-script look-alikes outranked the true match.
+- Taking `max(name, skeleton)` for every pair scored within 0.001 of the
+  cross-script-only rule. The cross-script-only rule was kept because it
+  leaves same-script ranking untouched (Rama and Ramu share a skeleton).
+- The raw skeleton makes about a third as many missed pairs identical as the
+  coarse one (218 against 638).
+- Ranking cost: 4M pairs in about 25 s, plus about 50 s once to build coarse
+  skeletons for all 10.3M targets in the target index.
 - A trimmed 9-key recipe that dropped the keys adding no new pairs lost to
   all 15 at every K (top 20: 0.908 against 0.920 recall). Those keys find the
   true pairs again, and the 20-point vote bonus keeps them above the cut.
@@ -121,6 +150,7 @@ recall, 0.954 oracle F₀.₅ and 36.6 candidates per entity at top 50.
 Seed 2026, 50k sample against all 10.3M targets, cap 50, 2026-09-26
 preprocessing. "Alone" is the key on its own. "Adds" is what the union of
 all 15 loses when only that key is removed (before the top-K cut).
+`phonetic_state` was measured afterwards against the other 15.
 
 | Strategy | Recall alone | Candidates alone | Adds recall | Adds candidates |
 | --- | ---: | ---: | ---: | ---: |
@@ -139,6 +169,7 @@ all 15 loses when only that key is removed (before the top-K cut).
 | `address_token_state_num` | 0.565 | 16.7 | +0.0044 | +1.9 |
 | `glued` | 0.420 | 4.7 | +0.0002 | +1.8 |
 | `name_token_house` | 0.566 | 11.0 | +0.0022 | +8.9 |
+| `phonetic_state` | 0.339 | 3.1 | +0.0042 | +0.8 |
 
 - `house_street` and `address_token_state` add no new pairs because their
   `_num` versions build the same keys plus address words that contain digits.
@@ -260,9 +291,14 @@ python scripts/blocking_experiments.py --sample 50000 --max-block 50 200 \
 - **Choose K.** Train the matcher on the top-50 candidates, then score the
   holdout keeping only ranks under 20, 30, and 50. Keep the K with the best
   real macro F₀.₅.
-- **Cross-script names:** 0.766 union recall on 7.4% of true pairs. Try a small
-  pass keyed on `name_phonetic_skeleton` + state. Preprocessing already ships
-  that column; no blocking key reads it yet.
+- **Cross-script names:** 0.812 union recall and 0.77 after the top-20 cut, on
+  7.4% of true pairs. Only 22% of the still-missed pairs have identical coarse
+  skeletons, but 94% have a skeleton on both sides, so a fuzzy match on
+  skeletons (shared q-grams rather than equality) could recover more. Tamil
+  and Malayalam have no skeleton.
+- **The matcher shares the cross-script blind spot.** Its name features also
+  score about 0 across scripts. It needs a skeleton-similarity feature that
+  reuses `coarse_skeleton()`.
 - **Fuzzy pass: TF-IDF cosine vs MinHash-LSH.** `fuzzy_blocking.py` is a stub;
   `scikit-learn==1.5.2` and `datasketch==1.6.5` are pinned.
 - **The submission file is written but not yet from a final recipe.**

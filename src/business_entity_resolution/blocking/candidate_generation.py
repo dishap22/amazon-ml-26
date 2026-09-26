@@ -4,9 +4,9 @@ The output of this stage is exactly what `output/candidate_pairs.tsv` records:
 the final candidate list the matching model runs inference over, not an
 earlier pass that gets filtered later.
 
-The submitted recipe is the cap-50 union through ``house_street``, then the
-top 50 candidates per Source 1 entity by name similarity, address similarity,
-and how many passes found the pair.
+The submitted recipe is the cap-50 union of every strategy, then the top K
+candidates per Source 1 entity by ``rank_scores``: name similarity, address
+similarity, and how many passes found the pair.
 """
 
 from __future__ import annotations
@@ -16,12 +16,14 @@ from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from .exact_blocking import (
     SUBMITTED_MAX_BLOCK,
     SUBMITTED_STRATEGIES,
     SUBMITTED_TOP_K,
     block_keys,
+    coarse_skeleton,
     join_blocks,
 )
 
@@ -33,11 +35,12 @@ def _table(records) -> pa.Table:
 
 
 class TargetIndex:
-    """Blocking keys for Source 2 and Source 3, built once and reused per chunk."""
+    """Blocking keys and ranking skeletons for Source 2 and Source 3, built once."""
 
-    def __init__(self, table: pa.Table, keys: dict):
+    def __init__(self, table: pa.Table, keys: dict, skeleton: pa.Array | None = None):
         self.table = table
         self.keys = keys
+        self.skeleton = skeleton
 
 
 def build_target_index(source2_records, source3_records, strategies=SUBMITTED_STRATEGIES) -> TargetIndex:
@@ -45,9 +48,11 @@ def build_target_index(source2_records, source3_records, strategies=SUBMITTED_ST
     targets = pa.concat_tables([
         _table(source2_records), _table(source3_records),
     ]).combine_chunks()
-    return TargetIndex(targets, {
-        strategy: block_keys(targets, strategy) for strategy in strategies
-    })
+    return TargetIndex(
+        targets,
+        {strategy: block_keys(targets, strategy) for strategy in strategies},
+        coarse_skeleton(targets),
+    )
 
 
 def _union(queries: pa.Table, targets: pa.Table, strategies, max_block: int, target_index=None):
@@ -75,24 +80,59 @@ def _union(queries: pa.Table, targets: pa.Table, strategies, max_block: int, tar
     )
 
 
-def _score(queries, targets, query_rows, target_rows, votes) -> np.ndarray:
+def rank_scores(queries, targets, query_rows, target_rows, votes, *,
+                target_skeleton: pa.Array | None = None,
+                chunk: int = 1_000_000) -> np.ndarray:
+    """Cheap ranking score per pair: name + address similarity + 20 * votes.
+
+    Names in different scripts share no characters, so ``token_set_ratio``
+    scores them 0 and the true match sinks below same-script look-alikes. For
+    a pair whose names are in different scripts and both have a skeleton, the
+    name part compares coarse phonetic skeletons instead. Same-script pairs
+    are scored exactly as before.
+    """
     from rapidfuzz import fuzz, process
 
-    def values(table, column, rows):
-        array = table[column].combine_chunks().fill_null("")
-        return array.take(pa.array(rows)).to_pylist()
+    query_rows = np.asarray(query_rows, np.int64)
+    target_rows = np.asarray(target_rows, np.int64)
+    if target_skeleton is None:
+        target_skeleton = coarse_skeleton(targets)
+    sides = {
+        column: (queries[column].combine_chunks().fill_null(""),
+                 targets[column].combine_chunks().fill_null(""))
+        for column in ("name_norm", "address_norm", "name_script")
+    }
+    sides["skeleton"] = (coarse_skeleton(queries).fill_null(""), target_skeleton.fill_null(""))
+    scores = np.empty(len(query_rows), np.float64)
+    for start in range(0, len(query_rows), chunk):
+        q = pa.array(query_rows[start:start + chunk])
+        t = pa.array(target_rows[start:start + chunk])
 
-    name = process.cpdist(
-        values(queries, "name_norm", query_rows),
-        values(targets, "name_norm", target_rows),
-        scorer=fuzz.token_set_ratio, workers=-1,
-    )
-    address = process.cpdist(
-        values(queries, "address_norm", query_rows),
-        values(targets, "address_norm", target_rows),
-        scorer=fuzz.token_set_ratio, workers=-1,
-    )
-    return np.asarray(name) + np.asarray(address) + 20.0 * votes
+        def pick(column):
+            left, right = sides[column]
+            return left.take(q), right.take(t)
+
+        name = np.asarray(process.cpdist(*(side.to_pylist() for side in pick("name_norm")),
+                                         scorer=fuzz.token_set_ratio, workers=-1), np.float64)
+        address = np.asarray(process.cpdist(*(side.to_pylist() for side in pick("address_norm")),
+                                            scorer=fuzz.token_set_ratio, workers=-1), np.float64)
+        query_script, target_script = pick("name_script")
+        query_skeleton, target_skeleton_rows = pick("skeleton")
+        cross = pc.and_(
+            pc.not_equal(query_script, target_script),
+            pc.and_(pc.greater(pc.utf8_length(query_skeleton), 0),
+                    pc.greater(pc.utf8_length(target_skeleton_rows), 0)),
+        )
+        swap = np.flatnonzero(cross.to_numpy(zero_copy_only=False))
+        if len(swap):
+            rows = pa.array(swap)
+            name[swap] = process.cpdist(
+                query_skeleton.take(rows).to_pylist(),
+                target_skeleton_rows.take(rows).to_pylist(),
+                scorer=fuzz.ratio, workers=-1,
+            )
+        scores[start:start + chunk] = name + address
+    return scores + 20.0 * np.asarray(votes, np.float64)
 
 
 def generate_candidates(
@@ -126,7 +166,10 @@ def generate_candidates(
     ranked = {entity_id: [] for entity_id in source_ids}
     if len(query_rows) == 0:
         return ranked
-    score = _score(queries, targets, query_rows, target_rows, votes)
+    score = rank_scores(
+        queries, targets, query_rows, target_rows, votes,
+        target_skeleton=None if target_index is None else target_index.skeleton,
+    )
     target_ids = targets["entity_id"].to_pylist()
     order = np.lexsort((-score, query_rows))
     kept = 0
