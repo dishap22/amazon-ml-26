@@ -22,8 +22,12 @@ this document keeps the detailed trace.
 
 ## Scope and safeguards
 
-- Development data: **training files only**. Test files were not opened during
-  EDA, rule design, or validation.
+- Development data: **training files only**, with one disclosed exception —
+  see the 2026-09-26 entries below. France test addresses were read to check
+  chunk-count/shuffle structure (no labels, no rule built from what was seen);
+  a France region/state dictionary was explicitly rejected for this reason.
+  EDA, rule design, and vocabulary content otherwise came from training files
+  or general knowledge only.
 - Raw `business_name`, `business_address`, and `country` values are never
   overwritten. Preprocessing appends derived comparison fields.
 - Lossy forms such as suffix-stripped names are supporting evidence, never
@@ -168,10 +172,19 @@ Rejected:
   - `name_variants`
   - `script`
   - `is_website`
+  - `phonetic_skeleton` (added 2026-09-26, see change log)
 - Latin accents are folded without deleting Indic vowel signs/viramas.
 - Legal vocabulary is canonicalized only at the trailing suffix position.
-- No automatic typo correction, transliteration, filler deletion, or digit
-  look-alike replacement is performed.
+- A trailing connective stranded by suffix stripping (`Smith & Co` ->
+  `smith and`) is folded into `legal_suffix` instead, added 2026-09-26.
+- No automatic typo correction or filler deletion is performed. Limited,
+  approximate transliteration bridging **is** performed (2026-09-26, see
+  change log) — it is a similarity signal, not a safe identifier.
+- Digit look-alike replacement **is** performed here, and only here: a token
+  of at least four characters whose digits are all in `0/1/3/5/6` has them
+  replaced by `o/l/e/s/g` (`5ervices` -> `services`). Corrected 2026-09-26:
+  this bullet previously claimed no such replacement happened, which had been
+  stale since the repair was added in the "Review-note coverage" entry.
 
 ### `normalize_addresses.py`
 
@@ -194,10 +207,26 @@ Rejected:
 - If multiple state-like components occur, the rightmost valid component wins,
   following postal ordering while still supporting state-first noise when it
   is the only state.
+- Comma-chunks are identified by **content, not position** (added 2026-09-26):
+  a chunk is the street/house-number chunk if its first token is a bare number
+  (an ordinal like `2nd` does not count); a chunk is excluded from city
+  candidacy if it contains a unit word. `city` is only ever a content guess
+  when exactly one non-state, non-house-number, non-unit chunk remains;
+  otherwise it falls back to the pre-existing positional heuristic unchanged.
+  This also scopes the US directional/ambiguous-suffix maps to the identified
+  street chunk only, rather than every chunk.
+
+### `vocabulary.py`
+
+- Added 2026-09-26. Data-only module: every lookup table shared by the name
+  and address normalisers (legal suffixes, street/unit/directional words,
+  state aliases, placeholder sets, Devanagari consonant-sound table), plus
+  `strip_latin_accents`, the one text primitive both modules needed. Replaces
+  a verbatim-duplicated copy of that function.
 
 ### `records.py`
 
-- `preprocess_records` appends 15 Arrow-backed derived columns without changing
+- `preprocess_records` appends 16 Arrow-backed derived columns without changing
   raw columns or row indexes.
 - Work is bounded by `chunk_size` (default 100,000) to avoid holding Python
   objects for the entire multi-million-row source.
@@ -261,26 +290,60 @@ Dependency-free regression tests:
 .venv/bin/python tests/test_evaluate.py
 ```
 
-Current result:
+Current result (2026-09-26):
 
-- Name tests: 10 passed.
-- Address tests: 11 passed.
+- Name tests: 21 passed.
+- Address tests: 23 passed.
 - Batch preprocessing tests: 5 passed.
-- Existing evaluation tests: 7 passed.
+- Existing evaluation tests: 7 passed (unchanged this round).
 - Python compilation, diff whitespace checks, and IDE lint checks pass.
 
 ## Known limitations and next work
 
-1. The derived columns are not yet written to a reusable parquet cache by a
-   command-line entry point.
-2. `city` is best-effort; Indian addresses can contain several locality levels,
+### To decide
+
+- **Addresses and digit look-alike repair.** Names-only as of 2026-09-26;
+  addresses get nothing. Chosen on a measured trade (~1 real repair lost per
+  12-24 corruptions avoided), not because addresses are clean. Options: leave
+  it off (current, simplest); a descriptor safelist plus ordinal pattern
+  (measured *worse* than the old guard, would need rework); an embedded
+  English wordlist gate (handles the population well, but conflicts with the
+  no-external-data rule this document applied when rejecting libpostal).
+  Decide before blocking is measured — it moves address token agreement.
+
+### Known limitations
+
+1. `city` is best-effort; Indian addresses can contain several locality levels,
    and the field should be treated as locality evidence rather than absolute
-   truth.
-3. State and house-number disagreements need explicit pairwise features, not
+   truth. Since 2026-09-26 it is a content-based guess when unambiguous (US:
+   99.9% non-empty on a real sample, up from 88.8%), falling back to the old
+   positional heuristic otherwise — never guessed when genuinely ambiguous
+   (this is why India and France still resolve it less often; see change log).
+2. State and house-number disagreements need explicit pairwise features, not
    filtering.
-4. No transliteration or phonetic representation has been accepted yet.
+3. A phonetic-skeleton view now bridges Latin/Devanagari and six more Indic
+   scripts (2026-09-26, see change log) — an approximate similarity signal,
+   not a safe identifier. Tamil and Malayalam were measured too unreliable
+   through the library used and are deliberately left unbridged (empty
+   skeleton) rather than shipped wrong.
+4. `house_number`/`unit`/`po_box` still scan the whole raw address string for
+   the first match, not the chunk holding that role (unlike `city`, which was
+   fixed 2026-09-26). Deliberately deferred — out of scope for now by explicit
+   decision, not an oversight. Revisit before relying on these fields' exact
+   values.
 5. The next stage is candidate blocking. It must compare several safe views,
    measure recall ceiling overall/by country, and avoid `name_core`-only keys.
+   Note: `origin/blocking` and `origin/sathvika/features` already carry
+   unmerged drafts of blocking, pairwise features, and a trained
+   matcher/threshold — the real next step is reviewing and re-measuring those
+   against current `main` (which changed after they forked), not starting
+   from a blank slate.
+
+(Removed 2026-09-25: a fifth item here claimed the derived columns weren't
+cached via a CLI entry point yet. That's incorrect — `scripts/preprocess.py`
+plus `records.write_preprocessed_parquet()` already do this, and the
+"Review-note coverage" change-log entry below already documents a completed
+full-train cache run. The item contradicted this document's own change log.)
 
 ## Coverage of the 2026-09-25 review notes
 
@@ -288,7 +351,7 @@ Current result:
 | --- | --- |
 | Mixed-language Indian addresses and landmarks | Indic text is preserved. Stable forms `nr`/`opp`/`rd` expand to `near`/`opposite`/`road`. Landmark words stay as tokens. |
 | Random symbols `- . { } [ ]` | Any character that is not a letter, number, or Indic combining mark becomes a space. |
-| Digit/letter mixing such as `PR0MPT`, `Roya1` | Inside a token of at least four characters, `0/1/3/5/6` become `o/l/e/s/g` only when every digit is one of those lookalikes. House numbers and ordinals such as `2nd` stay unchanged. |
+| Digit/letter mixing such as `PR0MPT`, `Roya1` | **Names only** (changed 2026-09-26). Inside a token of at least four characters, `0/1/3/5/6` become `o/l/e/s/g` only when every digit is one of those lookalikes. Addresses are left alone entirely, because there the same rule destroyed plot/flat/unit codes and ordinals far more often than it fixed anything — see the 2026-09-26 change-log entry. |
 | Accents `é è ç à`, including France | Latin accents are folded on every country, including unknown countries. France is not given US or India rules. |
 | `saint`/`st` and `limited`/`ltd` | `saint` becomes `st` except where a final US `st` means street. `ltd` and `limited` both become `limited` in any position. |
 | Legal words injected into the middle of a name | They are canonicalised but not deleted. Only a trailing legal-suffix run is removed from `name_core`. |
@@ -346,6 +409,87 @@ Total runtime was 14.8 minutes. These files are under `data/cache/train/` and ar
 - Added chunked, Arrow-backed DataFrame preprocessing.
 - Verified raw-column/index preservation and consistent source handling.
 - Benchmarked a 20,000-row train sample.
+
+### 2026-09-25 — Two `normalize_addresses.py` bug fixes
+
+- `_US_STATES`: added 6 missing states (HI/MI/MS/NV/NH/NJ). Codes derive from this
+  dict, so `state` and `city` came back empty — 5,400+ rows in `train_source3.tsv`.
+- `_repair_letter_digits`: guarded against address codes (`B106`->`blog`,
+  `35th`->`esth`). **Superseded 2026-09-26.**
+- Test `test_previously_missing_us_states_are_recognized`. Metrics owed.
+
+### 2026-09-25 — Generic street vocabulary for all countries
+
+- Added `GENERIC_STREET_WORDS` to `normalize_addresses.py`, applied to every country;
+  expansion had been US-only so France kept raw forms (45,731 rows, `test_source2.tsv`).
+  General postal vocabulary, not derived from any split.
+- Ambiguous forms withheld on the US path: `st`/`dr`/`ct`/`pl`, plus `r`, `all`.
+- Deduped the country maps against it (`STREET_ABBREVIATIONS` -> 4 entries; India
+  drops `rd`, `bldg`). Behaviour-neutral. Metrics owed.
+
+### 2026-09-26 — Digit look-alike repair moved to names only
+
+- Deleted `_repair_letter_digits` from `normalize_addresses.py`; `normalize_names.py`
+  keeps its copy. Supersedes the 09-25 exemption.
+- Why: on random samples of distinct rewritten tokens, addresses were ~23-of-25
+  identifiers destroyed (`pkt6`, `ward6`, `1stfloor`) across 17,887 rewrites; names
+  ~24-of-25 genuine (`5ervices`, `6ateway`) across 99,336.
+- Addresses do hold some real leetspeak (`t0wers`->`towers`), so this trades ~1 real
+  repair per 12-24 corruptions avoided. Metrics owed.
+
+### 2026-09-26 — Documentation corrections (no code change)
+
+- Removed a "Known limitations" item claiming no CLI parquet cache exists;
+  `scripts/preprocess.py` already does it, contradicting this file's own change log.
+- Fixed the `normalize_names.py` API bullet that denied digit look-alike replacement —
+  it does it, and now exclusively.
+- Fixed test counts; flagged `origin/blocking` + `origin/sathvika/features` as unmerged
+  drafts; rewrote the France "gap" item in `docs/data_overview.md`.
+
+### 2026-09-26 — Three audit fixes: FL/NE state, name ordinals, apostrophes
+
+- State is now read before the abbreviation maps run, so `fl`->floor and
+  `ne`->northeast stopped eating the state on every Florida/Nebraska record
+  (US rows with no state: 6,406 -> 0).
+- Digit-repair now skips `^\d+[a-z]{1,2}$`, so ordinals (`10th`, `105a`)
+  survive without losing the most common genuine repairs (`5ervices`, `6roup`).
+- Apostrophes are deleted rather than spaced out, so `St Mary's Rd` no longer
+  hits the directional map via a stray `s` (51,908 Source 1 rows affected).
+- Left messy/partial at the time: house number, `Unit E`, dangling cores,
+  duplicated accent-stripper, per-call vocab rebuild. All but house number
+  resolved in the entries above; house number still scans the raw string.
+
+### 2026-09-26 — Content-based chunk roles: city, `saint`/`Unit E`, embedded placeholders, dangling core
+
+- `city`, the street chunk, and the unit chunk are now found by content
+  (leading bare number = street chunk, a unit word = unit chunk), not
+  position, since chunks shuffle ~20% of the time. Fixes `saint`->`street` and
+  `Unit E`->`east` as a side effect, since the directional/suffix maps now
+  only touch the identified street chunk. `city` non-empty on a real sample:
+  US 88.8%->99.9%, India roughly flat, France untouched.
+- Placeholder words (`null`/`nan`/`none`/`na`/`N/A`) now stripped mid-chunk,
+  not just whole-chunk. `name_core` no longer strands a trailing connective
+  after suffix stripping.
+- Left messy/partial: house number/unit/po_box still scan the whole raw
+  string, not the identified chunk. France still gets no state/city (no
+  region dictionary — building one would need reading test structure to
+  confirm the right format, not done). A small slice of US rows (Wisconsin
+  rural route numbers) aren't recognised as the street chunk, falls back
+  safely rather than mis-tagging.
+
+### 2026-09-26 — `phonetic_skeleton`: bridges Latin/Devanagari + 6 more Indic scripts
+
+- New `name_phonetic_skeleton` view: a vowel-stripped consonant skeleton, so
+  names sharing zero tokens across scripts can still be compared (measured:
+  17.7% of matched India pairs have this problem). Devanagari uses a
+  hand-built table; Bengali/Gujarati/Gurmukhi/Kannada/Odia/Telugu use the
+  `indic_transliteration` library (MIT) — added to `requirements.txt`.
+  PyICU and Aksharamukha were evaluated and rejected first (install failure,
+  and AGPL license, respectively).
+- Left messy/partial: Tamil and Malayalam measured too unreliable through
+  this library, left unbridged rather than shipped wrong. This is a
+  similarity signal only, not a safe identifier, and isn't wired into any
+  matching/blocking step yet.
 
 ## Required entry for every future preprocessing change
 

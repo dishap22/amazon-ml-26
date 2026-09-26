@@ -20,10 +20,30 @@ except ImportError:  # Windows has no `resource`; peak RSS is then unreported.
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from business_entity_resolution.pipeline import read_tsv  # noqa: E402
+from business_entity_resolution.pipeline import _cache_path, read_tsv  # noqa: E402
 from business_entity_resolution.preprocessing.records import (  # noqa: E402
     write_preprocessed_parquet,
 )
+
+
+def cache_ground_truth(args) -> None:
+    """Cache <split>_ground_truth.tsv as parquet.
+
+    A declared output, not a side effect of whichever stage happened to read
+    the TSV first: scripts/blocking_experiments.py prefers this file and falls
+    back to the TSV. The test split has no labels, so there is nothing to do.
+    """
+    source = args.data_dir / f"{args.split}_ground_truth.tsv"
+    if not source.exists():
+        print(f"ground truth: no labels for split {args.split}")
+        return
+    output = _cache_path(source, args.cache_dir)
+    if args.force and output.exists():
+        output.unlink()
+    started = time.perf_counter()
+    rows = len(read_tsv(source, args.cache_dir))
+    print(f"ground truth: {rows:,} rows in {time.perf_counter() - started:.1f}s, "
+          f"cache {output.stat().st_size / 1e6:.1f} MB ({output})")
 
 
 def parse_args() -> argparse.Namespace:
@@ -48,7 +68,10 @@ def main() -> int:
         if (
             output.exists()
             and not args.force
-            and output.stat().st_mtime >= source_path.stat().st_mtime
+            # The raw TSVs get deleted to reclaim disk once they are cached;
+            # a source that is gone cannot have changed.
+            and (not source_path.exists()
+                 or output.stat().st_mtime >= source_path.stat().st_mtime)
         ):
             print(f"source {source}: cache is current ({output})")
             continue
@@ -56,9 +79,12 @@ def main() -> int:
         records = read_tsv(source_path, args.cache_dir)
         write_preprocessed_parquet(records, output, chunk_size=args.chunk_size)
         elapsed = time.perf_counter() - started
-        # macOS reports bytes; Linux reports kilobytes. Darwin is the development OS.
-        peak_bytes = (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-                      if resource else None)
+        peak_bytes = None
+        if resource is not None:
+            maxrss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            # Darwin reports bytes, Linux (the run host) kilobytes; record bytes
+            # so the key name is true on both.
+            peak_bytes = maxrss if sys.platform == "darwin" else maxrss * 1024
         item = {
             "source": source,
             "rows": len(records),
@@ -74,8 +100,10 @@ def main() -> int:
             f"cache {item['output_bytes'] / 1e6:.1f} MB"
         )
         del records
+    cache_ground_truth(args)
     metrics_path = args.cache_dir / args.split / "preprocess_metrics.json"
-    metrics_path.write_text(json.dumps(metrics, indent=2) + "\n")
+    if metrics:  # a fully cached run measured nothing; keep the real timings
+        metrics_path.write_text(json.dumps(metrics, indent=2) + "\n")
     return 0
 
 

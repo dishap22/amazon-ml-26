@@ -3,6 +3,7 @@
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 
@@ -12,7 +13,7 @@ from business_entity_resolution.blocking.candidate_generation import (  # noqa: 
     generate_candidates,
 )
 from business_entity_resolution.blocking.exact_blocking import (  # noqa: E402
-    STRATEGIES, SUBMITTED_STRATEGIES, block_keys, join_blocks,
+    STATE_STRATEGIES, STRATEGIES, SUBMITTED_STRATEGIES, block_keys, join_blocks,
 )
 from business_entity_resolution.preprocessing import preprocess_records  # noqa: E402
 
@@ -36,18 +37,36 @@ TARGETS = table([
 ])
 
 
-def pairs_for(strategy, max_block=None):
-    qr, qk = block_keys(QUERIES, strategy, query=True)
-    tr, tk = block_keys(TARGETS, strategy)
+def _keys_for(strategy, records=None):
+    _rows, keys = block_keys(TARGETS if records is None else records, strategy)
+    return {key for key in keys.to_pylist() if key}
+
+
+def _with_state(records, value):
+    index = records.schema.get_field_index("state")
+    return records.set_column(index, "state",
+                              pa.array([value] * len(records), pa.large_string()))
+
+
+def pairs_for(strategy, max_block=None, queries=None, targets=None):
+    queries = QUERIES if queries is None else queries
+    targets = TARGETS if targets is None else targets
+    qr, qk = block_keys(queries, strategy, query=True)
+    tr, tk = block_keys(targets, strategy)
     pairs, _ = join_blocks(qr, qk, tr, tk, max_block)
-    q = QUERIES["entity_id"].to_pylist()
-    t = TARGETS["entity_id"].to_pylist()
+    q = queries["entity_id"].to_pylist()
+    t = targets["entity_id"].to_pylist()
     return {(q[a], t[b]) for a, b in zip(pairs["q"], pairs["t"])}
 
 
 def test_every_strategy_runs():
     for strategy in STRATEGIES:
         pairs_for(strategy)
+
+
+def test_strategy_list_is_unique_and_covers_the_submission():
+    assert len(STRATEGIES) == len(set(STRATEGIES)) == 15
+    assert set(SUBMITTED_STRATEGIES) <= set(STRATEGIES)
 
 
 def test_keys_never_cross_countries():
@@ -67,9 +86,25 @@ def test_wildcard_state_reaches_address_less_targets():
     assert ("S1-2", "S3-1") in pairs_for("name_token_state")
 
 
-def test_max_block_drops_oversized_blocks():
-    assert pairs_for("name_token_state", max_block=1) >= {("S1-2", "S3-1")}
-    assert pairs_for("name_token_state", max_block=0) == set()
+def test_max_block_drops_oversized_blocks_but_keeps_small_ones():
+    query_rows = np.array([0, 1])
+    query_keys = pa.array(["a", "b"], pa.large_string())
+    target_rows = np.array([0, 1, 2])
+    target_keys = pa.array(["a", "a", "b"], pa.large_string())
+
+    def join(max_block):
+        pairs, sizes = join_blocks(query_rows, query_keys, target_rows,
+                                   target_keys, max_block)
+        found = {(int(q), int(t)) for q, t in zip(pairs["q"], pairs["t"])}
+        return found, sorted(sizes.tolist())
+
+    assert join(None)[0] == {(0, 0), (0, 1), (1, 2)}
+    assert join(2)[0] == {(0, 0), (0, 1), (1, 2)}
+    # Block "a" holds 2 targets and goes; the size-1 block "b" must survive.
+    assert join(1)[0] == {(1, 2)}
+    assert join(0)[0] == set()
+    # sizes reports the blocks as they were, before the cap removed any.
+    assert all(join(cap)[1] == [1, 2] for cap in (None, 0, 1, 2))
 
 
 def test_submitted_recipe_stops_at_house_street_and_ranks_matches():
@@ -89,6 +124,108 @@ def test_submitted_recipe_stops_at_house_street_and_ranks_matches():
     )
     assert found["S1-1"] == ["S2-1"]
     assert found["S1-3"] == ["S2-2"]
+
+
+def test_glued_is_the_only_key_for_a_state_and_suffix_disagreement():
+    # Andhra Pradesh vs Telangana, plus a different city, house number and
+    # legal suffix -- every other strategy pins down at least one of those.
+    queries = table([("S1-5", "Kalyan Jewellers Inc",
+                      "1 MG Road, Hyderabad, Telangana", "India")])
+    targets = table([("S3-5", "Kalyan Jewellers Limited",
+                      "9 MG Road, Secunderabad, Andhra Pradesh", "India")])
+    for strategy in STRATEGIES:
+        found = ("S1-5", "S3-5") in pairs_for(strategy, queries=queries,
+                                              targets=targets)
+        assert found == (strategy == "glued"), strategy
+
+
+def test_core_state_ignores_the_legal_suffix():
+    assert ("S1-1", "S2-1") in pairs_for("core_state")
+    # "prime money incorporated" vs "prime money": name_exact needs both.
+    assert ("S1-1", "S2-1") not in pairs_for("name_exact")
+
+
+def test_variants_state_emits_one_key_per_dba_alias():
+    queries = table([("S1-3", "Cafe Lumiere", "12 Rue Victor Hugo, Lyon", "France")])
+    targets = table([("S2-3", "Lumiere Group DBA Cafe Lumiere",
+                      "5 Place Bellecour, Lyon", "France")])
+    # One row, two keys -- and, contrary to the branch comment, name_norm
+    # ("lumiere group dba cafe lumiere") is NOT one of them.
+    assert _keys_for("variants_state", targets) == {"France|*|lumiere group",
+                                                    "France|*|cafe lumiere"}
+    assert ("S1-3", "S2-3") in pairs_for("variants_state", queries=queries,
+                                         targets=targets)
+    for strategy in ("name_exact", "core_state", "glued_state"):
+        assert ("S1-3", "S2-3") not in pairs_for(strategy, queries=queries,
+                                                 targets=targets), strategy
+
+
+def test_name_token_house_needs_a_house_number():
+    assert ("S1-1", "S2-1") in pairs_for("name_token_house")
+    # S3-1 has no address at all, so no house number and therefore no key --
+    # name_token_state is what covers that record instead.
+    assert ("S1-2", "S3-1") not in pairs_for("name_token_house")
+    assert ("S1-2", "S3-1") in pairs_for("name_token_state")
+
+
+def test_name_token_city_needs_a_city():
+    assert ("S1-1", "S2-1") in pairs_for("name_token_city")
+    # No wildcard city, so the address-less S3-1 emits no key at all.
+    assert not _keys_for("name_token_city",
+                         table([("S3-1", "Vision Center LLC Industries", "", "US")]))
+    assert ("S1-2", "S3-1") not in pairs_for("name_token_city")
+
+
+def test_house_city_keys_need_all_four_components():
+    assert _keys_for("house_city") == {"US|OK|tahlequah|17560", "France|*|lyon|12"}
+    assert ("S1-1", "S2-1") in pairs_for("house_city")
+    # S3-1 has neither city nor house number; S3-2's city is unresolved.
+    assert ("S1-2", "S3-1") not in pairs_for("house_city")
+
+
+def test_address_token_needs_a_longer_word_than_house_street():
+    # min_len 4 against house_street's 3: "rue" blocks in one, not the other.
+    assert "France|*|12|rue" in _keys_for("house_street")
+    assert "France|rue" not in _keys_for("address_token")
+    assert "France|*|rue" not in _keys_for("address_token_state")
+    assert "France|lyon" in _keys_for("address_token")
+
+
+def test_state_strategies_are_exactly_the_strategies_reading_state():
+    for strategy in STRATEGIES:
+        one = _keys_for(strategy, _with_state(TARGETS, "AA"))
+        two = _keys_for(strategy, _with_state(TARGETS, "BB"))
+        assert one, strategy
+        assert (one != two) == (strategy in STATE_STRATEGIES), strategy
+
+
+def test_address_keys_survive_a_missing_state():
+    # These strategies read the raw state column and emitted no key at all
+    # when it was unparseable, silently dropping the highest-recall pass for
+    # the records that most needed it. They key under "*" instead.
+    for strategy in STATE_STRATEGIES:
+        assert ("S1-3", "S2-2") in pairs_for(strategy), strategy
+
+
+def test_digit_variants_block_on_indian_locality_numbers():
+    # Different city and a house number written two ways; "sector 22" is all
+    # the two rows share, and alpha-only tokenisation throws it away.
+    queries = table([("S1-4", "Sharma Stores", "Plot 74, Sector 22, Noida, UP", "India")])
+    targets = table([("S3-4", "Sharma Stores", "74, Sector 22, Kanpur, UP", "India")])
+    for strategy in ("house_street_num", "address_token_state_num"):
+        assert ("S1-4", "S3-4") in pairs_for(strategy, queries=queries,
+                                             targets=targets), strategy
+    for strategy in ("house_street", "address_token_state"):
+        assert ("S1-4", "S3-4") not in pairs_for(strategy, queries=queries,
+                                                 targets=targets), strategy
+
+
+def test_digit_tokens_shorter_than_the_floor_are_dropped():
+    records = table([("S3-6", "Sharma Stores", "Plot 7, Sector 22, Noida, UP", "India")])
+    keys = _keys_for("address_token_state_num", records)
+    assert "India|UP|22" in keys
+    # One digit is noise rather than a locality number: digit_min_len is 2.
+    assert "India|UP|7" not in keys
 
 
 def test_unknown_strategy_raises():

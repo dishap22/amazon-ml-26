@@ -33,6 +33,7 @@ NAME_COLUMNS = [
     "name_glued",
     "name_variants",
     "name_script",
+    "name_phonetic_skeleton",
 ]
 
 ADDRESS_COLUMNS = [
@@ -72,6 +73,7 @@ def _preprocess_chunk(records: pd.DataFrame) -> pd.DataFrame:
         # Python list-valued/object column on the 10M-row source tables.
         values["name_variants"].append("\x1f".join(name_parts.name_variants))
         values["name_script"].append(name_parts.script)
+        values["name_phonetic_skeleton"].append(name_parts.phonetic_skeleton)
         values["name_is_website"].append(name_parts.is_website)
 
         values["address_norm"].append(address_parts.address_norm)
@@ -167,9 +169,13 @@ def write_preprocessed_parquet(
             writer.close()
             writer = None
         os.replace(temporary, path)
-    except Exception:
-        if writer is not None:
-            writer.close()
-        temporary.unlink(missing_ok=True)
+    # BaseException, not Exception: Ctrl-C is the case that matters, and a
+    # KeyboardInterrupt here strands an open writer on a .tmp of hundreds of MB.
+    except BaseException:
+        try:
+            if writer is not None:
+                writer.close()
+        finally:
+            temporary.unlink(missing_ok=True)
         raise
     return path

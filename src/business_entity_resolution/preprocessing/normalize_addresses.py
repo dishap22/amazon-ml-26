@@ -3,6 +3,9 @@
 The raw address is retained and parsed into multiple comparison fields.
 Country-specific rules are selected only for known countries; every unknown
 country receives the safe generic normalisation instead of being rejected.
+
+Comma-chunks are shuffled in ~20% of records, so components are identified by
+content rather than position. Lookup tables live in `vocabulary.py`.
 """
 
 from __future__ import annotations
@@ -11,98 +14,25 @@ from dataclasses import dataclass
 import re
 import unicodedata
 
+from .vocabulary import (
+    APOSTROPHES,
+    EMBEDDED_PLACEHOLDER_TOKENS,
+    GENERIC_STREET_WORDS,
+    INDIA_STATE_ALIASES,
+    INDIA_WORDS,
+    PLACEHOLDERS,
+    STREET_ABBREVIATIONS,
+    UNIT_DESIGNATORS,
+    US_DIRECTIONALS,
+    US_STATE_ALIASES,
+    strip_latin_accents,
+)
 
-# Canonical forms are expanded words. The mappings are applied only for the
-# relevant country and, for ambiguous US suffixes such as "st" and "dr", only
-# near the end of a comma-delimited street component.
-STREET_ABBREVIATIONS: dict[str, str] = {
-    "ave": "avenue",
-    "blvd": "boulevard",
-    "cir": "circle",
-    "ct": "court",
-    "dr": "drive",
-    "hwy": "highway",
-    "ln": "lane",
-    "pkwy": "parkway",
-    "pl": "place",
-    "rd": "road",
-    "rte": "route",
-    "st": "street",
-    "ter": "terrace",
-    "trl": "trail",
-}
-
-_US_DIRECTIONALS = {
-    "n": "north",
-    "s": "south",
-    "e": "east",
-    "w": "west",
-    "ne": "northeast",
-    "nw": "northwest",
-    "se": "southeast",
-    "sw": "southwest",
-}
-_UNIT_DESIGNATORS = {
-    "apt": "apartment",
-    "apartment": "apartment",
-    "bldg": "building",
-    "building": "building",
-    "fl": "floor",
-    "floor": "floor",
-    "rm": "room",
-    "room": "room",
-    "ste": "suite",
-    "suite": "suite",
-    "unit": "unit",
-}
-_PLACEHOLDERS = {"", "-", "n a", "na", "nan", "none", "null"}
-
-# Full-name/code pairs observed directly in matched training records. Internet
-# sources informed the parsing method, not the vocabulary used by the model.
-_US_STATES = {
-    "alabama": "AL", "alaska": "AK", "arizona": "AZ", "arkansas": "AR",
-    "california": "CA", "colorado": "CO", "connecticut": "CT",
-    "delaware": "DE", "district of columbia": "DC", "florida": "FL",
-    "georgia": "GA", "idaho": "ID", "illinois": "IL",
-    "indiana": "IN", "iowa": "IA", "kansas": "KS", "kentucky": "KY",
-    "louisiana": "LA", "maine": "ME", "maryland": "MD",
-    "massachusetts": "MA", "minnesota": "MN", "missouri": "MO",
-    "montana": "MT", "nebraska": "NE", "new mexico": "NM",
-    "new york": "NY",
-    "north carolina": "NC", "north dakota": "ND", "ohio": "OH",
-    "oklahoma": "OK", "oregon": "OR", "pennsylvania": "PA",
-    "rhode island": "RI", "south carolina": "SC", "south dakota": "SD",
-    "tennessee": "TN", "texas": "TX", "utah": "UT", "vermont": "VT",
-    "virginia": "VA", "washington": "WA", "west virginia": "WV",
-    "wisconsin": "WI", "wyoming": "WY",
-}
-_US_STATE_ALIASES = {
-    **_US_STATES,
-    **{code.casefold(): code for code in _US_STATES.values()},
-    "washington dc": "DC",
-}
-
-# States observed in Source 1, plus their codes and native-script forms found
-# in matched Source 2/3 training records. Orissa is retained as an alias for
-# the current name Odisha because both occur in the supplied data.
-_INDIA_STATE_ALIASES = {
-    "andhra pradesh": "AP", "ap": "AP", "ఆంధ్రప్రదేశ్": "AP",
-    "bihar": "BR", "br": "BR", "बिहार": "BR",
-    "delhi": "DL", "dl": "DL", "दिल्ली": "DL",
-    "gujarat": "GJ", "gj": "GJ", "ગુજરાત": "GJ",
-    "haryana": "HR", "hr": "HR", "हरियाणा": "HR",
-    "karnataka": "KA", "ka": "KA", "ಕರ್ನಾಟಕ": "KA",
-    "kerala": "KL", "keralam": "KL", "kl": "KL", "കേരളം": "KL",
-    "madhya pradesh": "MP", "mp": "MP", "मध्य प्रदेश": "MP",
-    "maharashtra": "MH", "mh": "MH", "महाराष्ट्र": "MH",
-    "odisha": "OD", "orissa": "OD", "od": "OD", "or": "OD", "ଓଡ଼ିଶା": "OD",
-    "punjab": "PB", "pb": "PB", "ਪੰਜਾਬ": "PB",
-    "rajasthan": "RJ", "rj": "RJ", "राजस्थान": "RJ",
-    "tamil nadu": "TN", "tn": "TN", "தமிழ்நாடு": "TN",
-    "telangana": "TG", "tg": "TG", "తెలంగాణ": "TG",
-    "uttar pradesh": "UP", "up": "UP", "उत्तर प्रदेश": "UP",
-    "west bengal": "WB", "wb": "WB", "পশ্চিমবঙ্গ": "WB",
-}
+# Digit look-alike repair ("0/1/3/5/6" -> "o/l/e/s/g") deliberately does NOT
+# run here; it lives only in normalize_names.py. Measured over 18.5M address
+# tokens it rewrote 17,887, and ~23 of a random 25 were legitimate identifiers
+# being destroyed ("pkt6"->"pktg", "6bis"->"gbis"). The same scan on business
+# names was ~24 of 25 genuine. See docs/preprocessing.md.
 
 _HOUSE_NUMBER_RE = re.compile(
     r"(?<![\w])(\d+[a-z]?(?:\s*[-/]\s*\d+[a-z]?)*)(?![\w])",
@@ -114,8 +44,11 @@ _PREMISE_NUMBER_RE = re.compile(
     r"(\d+[a-z]?(?:\s*[-/]\s*\d+[a-z]?)*)",
     re.IGNORECASE,
 )
+# Bare "fl" stays in: on US Source 1 it marks a floor ~21,900 times against
+# ~2,100 uses as the Florida code. The "Miami, FL 33101" collision is undone
+# afterwards instead — see the postal-code check in normalize_address_parts.
 _UNIT_RE = re.compile(
-    r"(?:(?<!#)#(?!#)|\b(?:apt|apartment|ste|suite|unit|fl|floor|rm|room)\b)"
+    r"(?:(?<!#)#(?!#)|\b(?:apt|apartment|ste|suite|unit|fl|flr|floor|rm|room)\b)"
     r"\s*[:.-]?\s*([a-z0-9-]+)",
     re.IGNORECASE,
 )
@@ -123,6 +56,19 @@ _PO_BOX_RE = re.compile(
     r"\bp\s*\.?\s*o\s*\.?\s*box\s*[:.-]?\s*([a-z0-9-]+)",
     re.IGNORECASE,
 )
+# A house number is digits with at most one trailing letter ("1014", "105a").
+# Ordinals ("2nd", "11th") always end in two letters, so this separates them
+# without an explicit blocklist.
+_HOUSE_NUMBER_TOKEN_RE = re.compile(r"^\d+[a-z]?$", re.IGNORECASE)
+_UNIT_WORD_RE = re.compile(
+    r"\b(?:" + "|".join(sorted(UNIT_DESIGNATORS, key=len, reverse=True)) + r")\b"
+)
+# "n/a" embedded next to real text ("N/A Suite 2") splits into the two
+# one-letter tokens "n"/"a" once punctuation is cleaned, too collision-prone
+# to strip as bare tokens (a real directional "N" or unit letter "A" would
+# also match). The literal separator - a slash or dot - is what makes this
+# safe to catch: an address never coincidentally puts one between N and A.
+_EMBEDDED_NA_RE = re.compile(r"\bn\s*[./]\s*a\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -142,21 +88,11 @@ class NormalizedAddress:
     address_missing: bool
 
 
-def _strip_latin_accents(text: str) -> str:
-    output: list[str] = []
-    for char in text:
-        decomposed = unicodedata.normalize("NFKD", char)
-        base = decomposed[0] if decomposed else char
-        if base.isascii() and base.isalpha():
-            output.extend(c for c in decomposed if not unicodedata.combining(c))
-        else:
-            output.append(char)
-    return "".join(output)
-
-
 def _clean_component(component: str) -> str:
-    text = _strip_latin_accents(component).casefold().strip()
+    text = strip_latin_accents(component).casefold().strip()
     text = text.replace("&", " and ")
+    for mark in APOSTROPHES:
+        text = text.replace(mark, "")
     return " ".join(
         "".join(
             char
@@ -178,57 +114,93 @@ def _country_key(country: str | None) -> str:
     return country.strip()
 
 
-def _repair_letter_digits(token: str) -> str:
-    if (
-        len(token) < 4
-        or not any(character.isalpha() for character in token)
-        or any(character.isdigit() and character not in "01356" for character in token)
-    ):
-        return token
-    return token.translate(str.maketrans({"0": "o", "1": "l", "3": "e", "5": "s", "6": "g"}))
-
-
-def _normalise_component_tokens(component: str, country: str) -> list[str]:
-    tokens = [_repair_letter_digits(token) for token in _clean_component(component).split()]
+def _normalise_component_tokens(
+    component: str,
+    country: str,
+    is_street_component: bool = False,
+) -> list[str]:
+    component = _EMBEDDED_NA_RE.sub(" ", component)
+    tokens = _clean_component(component).split()
+    tokens = [token for token in tokens if token not in EMBEDDED_PLACEHOLDER_TOKENS]
     if not tokens:
         return []
 
-    tokens = [_UNIT_DESIGNATORS.get(token, token) for token in tokens]
+    # Tracked before expansion so the ambiguous suffix map below never turns a
+    # real "Saint" into "Street", even inside the street component.
+    saint_indices = {index for index, token in enumerate(tokens) if token == "saint"}
+    tokens = [UNIT_DESIGNATORS.get(token, token) for token in tokens]
     tokens = ["st" if token == "saint" else token for token in tokens]
+    tokens = [GENERIC_STREET_WORDS.get(token, token) for token in tokens]
     if country == "US":
-        tokens = [_US_DIRECTIONALS.get(token, token) for token in tokens]
-        # USPS street suffixes occur at the right side of the delivery line.
-        # Restricting the map avoids changing a city such as "St Louis".
-        suffix_index = len(tokens) - 1
-        if tokens[-1] in _US_DIRECTIONALS.values():
-            suffix_index -= 1
-        if suffix_index > 0:
-            tokens[suffix_index] = STREET_ABBREVIATIONS.get(
-                tokens[suffix_index],
-                tokens[suffix_index],
-            )
+        # Directionals and the ambiguous suffix map fire only inside the
+        # house-number/street chunk, which is what keeps "St Louis" and
+        # "Unit E" intact without a special case per bug.
+        if is_street_component:
+            tokens = [US_DIRECTIONALS.get(token, token) for token in tokens]
+            suffix_index = len(tokens) - 1
+            if tokens[-1] in US_DIRECTIONALS.values():
+                suffix_index -= 1
+            if suffix_index > 0 and suffix_index not in saint_indices:
+                tokens[suffix_index] = STREET_ABBREVIATIONS.get(
+                    tokens[suffix_index],
+                    tokens[suffix_index],
+                )
     elif country == "India":
-        # Landmark words stay in the text. Only stable abbreviations are expanded.
-        india_words = {
-            "rd": "road",
-            "nr": "near",
-            "opp": "opposite",
-            "op": "opposite",
-            "bldg": "building",
-        }
-        tokens = [india_words.get(token, token) for token in tokens]
+        tokens = [INDIA_WORDS.get(token, token) for token in tokens]
     return tokens
 
 
-def _components(address: str, country: str) -> list[str]:
-    output: list[str] = []
+def _resolved_components(
+    address: str,
+    country: str,
+) -> tuple[list[str], list[str], str, int | None, frozenset[int]]:
+    """Return (surface, normalised, state, state_index, digit_leading), aligned.
+
+    State is read off the surface forms, before the abbreviation maps run:
+    those rewrite "fl" to "floor" and "ne" to "northeast", which destroyed the
+    state for every Florida and Nebraska record (6,406 US Source 1 rows). The
+    state component is then left in surface form so the code survives into
+    `address_norm` and the token view.
+
+    `digit_leading` marks components starting with a house-number-like token,
+    used to scope the US-only maps and to pick the city by elimination.
+    """
+    surface: list[str] = []
+    raw_kept: list[str] = []
     for raw_component in address.split(","):
-        if _clean_component(raw_component) in _PLACEHOLDERS:
+        cleaned = _clean_component(raw_component)
+        if cleaned in PLACEHOLDERS:
             continue
-        cleaned = " ".join(_normalise_component_tokens(raw_component, country))
-        if cleaned:
-            output.append(cleaned)
-    return output
+        surface.append(cleaned)
+        raw_kept.append(raw_component)
+
+    if not surface:
+        return [], [], "", None, frozenset()
+
+    state, state_index = _extract_state(surface, country)
+    digit_leading = frozenset(
+        index
+        for index, component in enumerate(surface)
+        if index != state_index
+        and _HOUSE_NUMBER_TOKEN_RE.match(component.split(" ", 1)[0])
+    )
+    # Two genuine house-number chunks are very rare, so the first is the
+    # street component the US-only maps are scoped to.
+    street_index = min(digit_leading) if country == "US" and digit_leading else None
+
+    normalised = [
+        " ".join(
+            _normalise_component_tokens(raw, country, is_street_component=index == street_index)
+        )
+        for index, raw in enumerate(raw_kept)
+    ]
+    if state_index is not None:
+        normalised[state_index] = surface[state_index]
+    return surface, normalised, state, state_index, digit_leading
+
+
+def _components(address: str, country: str) -> list[str]:
+    return _resolved_components(address, country)[1]
 
 
 def normalize_address(address: str, country: str | None = None) -> str:
@@ -253,7 +225,7 @@ def extract_postal_code(address: str, country: str | None = None) -> str | None:
         match = re.search(r"(?<!\d)([1-9]\d{5})(?!\d)", address)
     else:
         # A generic 4-6 digit pattern is too easily confused with a house
-        # number. Unknown countries pass through safely without guessing.
+        # number, so unknown countries pass through without guessing.
         return None
     return match.group(1) if match else None
 
@@ -265,16 +237,15 @@ def address_tokens(address: str, country: str | None = None) -> list[str]:
 
 def _extract_state(components: list[str], country: str) -> tuple[str, int | None]:
     aliases = (
-        _US_STATE_ALIASES
+        US_STATE_ALIASES
         if country == "US"
-        else _INDIA_STATE_ALIASES
+        else INDIA_STATE_ALIASES
         if country == "India"
         else {}
     )
-    # Postal formats normally place the state toward the right. Some noisy
-    # records put it first, but in records with multiple state-like components
-    # the rightmost one is much more reliable (for example "... Ka, Mumbai,
-    # Maharashtra").
+    # Postal order puts the state toward the right. Where several components
+    # look state-like, the rightmost is far more reliable ("... Ka, Mumbai,
+    # Maharashtra"); a lone state-first component is still found.
     for index in range(len(components) - 1, -1, -1):
         component = components[index]
         candidates = [component]
@@ -288,17 +259,45 @@ def _extract_state(components: list[str], country: str) -> tuple[str, int | None
     return "", None
 
 
-def _extract_city(components: list[str], state_index: int | None) -> str:
-    if state_index is None or not components:
+def _extract_city(
+    components: list[str],
+    state_index: int | None,
+    digit_leading: frozenset[int],
+) -> str:
+    if not components:
         return ""
-    if state_index > 0:
+    # By content: the city is whatever is not the house-number chunk, the
+    # state, or a unit/premise chunk — which survives the shuffle and needs
+    # no country-specific vocabulary at all (`digit_leading` and the unit-word
+    # check are content tests, not per-country lookups). Trusted only when
+    # exactly one component qualifies.
+    candidates = [
+        index
+        for index, component in enumerate(components)
+        if index != state_index
+        and index not in digit_leading
+        and not _UNIT_WORD_RE.search(component)
+    ]
+    if len(candidates) == 1:
+        city = components[candidates[0]]
+    elif state_index is None:
+        # No resolved state to anchor a positional guess against, and more
+        # than one (or zero) content candidates left - for a country with no
+        # state/region dictionary this is genuinely ambiguous (e.g. a French
+        # address usually leaves both city and région as candidates). Guessing
+        # by position here would just reintroduce the same shuffle-fragility
+        # already fixed above, with no anchor to justify it. Leave it unknown.
+        return ""
+    elif state_index > 0:
+        # A known country's state IS a reliable anchor, so its immediate
+        # neighbour is still a reasonable fallback guess when content alone
+        # left more than one candidate (e.g. India's multi-chunk addresses).
         city = components[state_index - 1]
     elif len(components) > 1:
         city = components[1]
     else:
         return ""
     city = re.sub(r"^city of\s+|\s+city$", "", city).strip()
-    # Do not label obvious unit/premise components as cities.
     if re.search(r"\b(?:unit|suite|apartment|floor|room)\b|\d", city):
         return ""
     return city
@@ -312,9 +311,10 @@ def normalize_address_parts(
     if not isinstance(address, str):
         raise TypeError("address must be a string")
     country_key = _country_key(country)
-    components = _components(address, country_key)
+    _surface, components, state, state_index, digit_leading = _resolved_components(
+        address, country_key
+    )
     normalized = " ".join(components)
-    state, state_index = _extract_state(components, country_key)
 
     premise_match = _PREMISE_NUMBER_RE.search(address)
     number_match = premise_match or _HOUSE_NUMBER_RE.search(address)
@@ -327,14 +327,20 @@ def normalize_address_parts(
     po_box_match = _PO_BOX_RE.search(address)
     postal_code = extract_postal_code(address, country_key) or ""
 
+    # A unit equal to the postal code means the marker was a state code next
+    # to a ZIP ("Miami, FL 33101"), not a unit.
+    unit = unit_match.group(1).casefold() if unit_match else ""
+    if unit and unit == postal_code:
+        unit = ""
+
     return NormalizedAddress(
         raw=address,
         address_norm=normalized,
         country=country_key,
         house_number=house_number,
-        unit=unit_match.group(1).casefold() if unit_match else "",
+        unit=unit,
         po_box=po_box_match.group(1).casefold() if po_box_match else "",
-        city=_extract_city(components, state_index),
+        city=_extract_city(components, state_index, digit_leading),
         state=state,
         postal_code=postal_code,
         tokens=tuple(normalized.split()),

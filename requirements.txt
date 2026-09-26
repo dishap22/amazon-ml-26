@@ -9,6 +9,11 @@ pyarrow==18.1.0
 rapidfuzz==3.10.1
 datasketch==1.6.5
 
+# Devanagari uses a hand-built table (measured to outperform this library on
+# our data); this covers Bengali/Gujarati/Gurmukhi/Kannada/Odia/Telugu for the
+# name-transliteration bridge. Tamil/Malayalam measured too weak, left unbridged.
+indic_transliteration==2.3.82
+
 # Model
 xgboost==2.1.2
 

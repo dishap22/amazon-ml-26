@@ -4,53 +4,61 @@ The full normalised name and its legal suffix are deliberately retained.
 Suffix-stripped names are useful as an additional comparison field, but are
 not safe identifiers: many distinct Source 1 entities share the same core
 name.
+
+Lookup tables live in `vocabulary.py`.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import groupby
 import re
 import unicodedata
 
+from indic_transliteration import sanscript
 
-# Map a canonical suffix token to observed surface forms. Punctuation is
-# removed before this map is applied, so dotted forms such as "Inc." and
-# "L.L.C." do not need separate entries.
-LEGAL_SUFFIXES: dict[str, set[str]] = {
-    "company": {"co", "company"},
-    "corporation": {"corp", "corporation"},
-    "incorporated": {"inc", "incorporated"},
-    "limited": {"ltd", "limited"},
-    "private": {"pvt", "private"},
-    "llc": {"llc"},
-    "llp": {"llp"},
-    "lp": {"lp"},
-    "pc": {"pc"},
-    "plc": {"plc"},
-    "pllc": {"pllc"},
-    "opc": {"opc"},
-}
-
-_SUFFIX_LOOKUP = {
-    surface: canonical
-    for canonical, surfaces in LEGAL_SUFFIXES.items()
-    for surface in surfaces
-}
-# "co" also means "co-op". Canonicalise it only when trailing; every other
-# legal token is unambiguous enough to canonicalise in any position.
-_AMBIGUOUS_SUFFIXES = {"co"}
-_LOOKALIKE_DIGITS = str.maketrans({"0": "o", "1": "l", "3": "e", "5": "s", "6": "g"})
-
-# Punctuation removal turns dotted legal acronyms into separate one-letter
-# tokens. Collapse only known legal forms, not arbitrary initials.
-_DOTTED_LEGAL_FORMS: tuple[tuple[tuple[str, ...], str], ...] = (
-    (("p", "l", "l", "c"), "pllc"),
-    (("l", "l", "c"), "llc"),
-    (("l", "l", "p"), "llp"),
-    (("p", "l", "c"), "plc"),
-    (("o", "p", "c"), "opc"),
-    (("p", "v", "t"), "private"),
+from .vocabulary import (
+    AMBIGUOUS_SUFFIXES,
+    APOSTROPHES,
+    DEVANAGARI_CONSONANT_SOUNDS,
+    DEVANAGARI_NASAL_MARKS,
+    DOTTED_LEGAL_FORMS,
+    LEGAL_SUFFIXES,
+    LOOKALIKE_DIGITS,
+    SCRIPT_RANGES,
+    SUFFIX_LOOKUP,
+    TRAILING_CONNECTIVES,
+    strip_latin_accents,
 )
+
+_LATIN_VOWELS = set("aeiou")
+
+# Measured against real matched India pairs (train ground truth): these 6
+# scripts scored 77-85% mean skeleton similarity through this library and are
+# worth bridging. Devanagari is handled by the hand-built table above instead
+# - it measured slightly better on our data (85% vs 81%) than routing it
+# through here too. Tamil (46%) and Malayalam (60%) measured too unreliable
+# to ship - left unbridged rather than guessed at.
+_SANSCRIPT_SCHEME_MAP = {
+    "bengali": sanscript.BENGALI,
+    "gujarati": sanscript.GUJARATI,
+    "gurmukhi": sanscript.GURMUKHI,
+    "kannada": sanscript.KANNADA,
+    "odia": sanscript.ORIYA,
+    "telugu": sanscript.TELUGU,
+}
+
+
+def _char_script_bucket(char: str) -> str:
+    if char.isascii() and char.isalpha():
+        return "latin"
+    if char.isdigit():
+        return "digit"
+    codepoint = ord(char)
+    for script, start, end in SCRIPT_RANGES:
+        if start <= codepoint <= end:
+            return script
+    return "other"
 
 _TRAILING_ID_RE = re.compile(r"(?:#\s*\d+|\s+-\s*\d{4,})\s*$")
 _DBA_MARKER_RE = re.compile(
@@ -63,16 +71,10 @@ _DOMAIN_RE = re.compile(
     r"\.(?:com|in|org|net|co)(?:\.[a-z]{2})?(?:/.*)?$",
     re.IGNORECASE,
 )
-
-_SCRIPT_RANGES: tuple[tuple[str, int, int], ...] = (
-    ("devanagari", 0x0900, 0x097F),
-    ("bengali", 0x0980, 0x09FF),
-    ("gujarati", 0x0A80, 0x0AFF),
-    ("tamil", 0x0B80, 0x0BFF),
-    ("telugu", 0x0C00, 0x0C7F),
-    ("kannada", 0x0C80, 0x0CFF),
-    ("malayalam", 0x0D00, 0x0D7F),
-)
+# Digits plus one or two trailing letters is an ordinal or unit code ("10th",
+# "105a"), never leetspeak. A leading digit alone can't be the test: "5ervices"
+# and "6roup" are among the most common genuine repairs.
+_ORDINAL_OR_CODE_RE = re.compile(r"^\d+[a-z]{1,2}$")
 
 
 @dataclass(frozen=True)
@@ -86,26 +88,72 @@ class NormalizedName:
     name_variants: tuple[str, ...]
     script: str
     is_website: bool
+    phonetic_skeleton: str
 
 
-def _strip_latin_accents(text: str) -> str:
-    """Remove accents from Latin letters without damaging Indic vowel marks."""
-    output: list[str] = []
-    for char in text:
-        decomposed = unicodedata.normalize("NFKD", char)
-        base = decomposed[0] if decomposed else char
-        if base.isascii() and base.isalpha():
-            output.extend(c for c in decomposed if not unicodedata.combining(c))
-        else:
-            output.append(char)
-    return "".join(output)
+def _latin_run_skeleton(run: str) -> list[str]:
+    return [char for char in run if char not in _LATIN_VOWELS]
+
+
+def _devanagari_run_skeleton(run: str) -> list[str]:
+    skeleton: list[str] = []
+    for char in run:
+        if char in DEVANAGARI_NASAL_MARKS:
+            skeleton.append("n")
+        elif char in DEVANAGARI_CONSONANT_SOUNDS:
+            skeleton.append(DEVANAGARI_CONSONANT_SOUNDS[char])
+    return skeleton
+
+
+def _sanscript_run_skeleton(run: str, scheme: str) -> list[str]:
+    try:
+        romanized = sanscript.transliterate(run, scheme, sanscript.ITRANS)
+    except Exception:
+        # A malformed run must not fail a 12M-row batch job; contribute
+        # nothing rather than guess.
+        return []
+    return [
+        char
+        for char in romanized.casefold()
+        if char.isascii() and char.isalpha() and char not in _LATIN_VOWELS
+    ]
+
+
+def _phonetic_skeleton(normalized_name: str) -> str:
+    """Script-blind consonant skeleton, to bridge differently-scripted
+    spellings of the same name ("Global" and "ग्लोबल" both -> "glbl").
+
+    Vowels carry the least reliable part of any transliteration, so every
+    script drops them and keeps only consonant sounds - approximate on
+    purpose, since this is an extra similarity signal to use alongside
+    others, not a safe identifier. Devanagari uses a hand-built table
+    (measured to outperform the library below on our own data); Bengali,
+    Gujarati, Gurmukhi, Kannada, Odia and Telugu are romanised via
+    `indic_transliteration` and then vowel-stripped the same way. Tamil,
+    Malayalam and anything else measured too unreliable to bridge (see
+    `_SANSCRIPT_SCHEME_MAP`) contribute nothing, so the result is "" rather
+    than a guess. Works run-by-run, so a mixed-script name still gets a
+    partial skeleton from whichever parts it can bridge.
+    """
+    skeleton: list[str] = []
+    for bucket, chars in groupby(normalized_name, key=_char_script_bucket):
+        run = "".join(chars)
+        if bucket == "latin":
+            skeleton.extend(_latin_run_skeleton(run))
+        elif bucket == "digit":
+            skeleton.append(run)
+        elif bucket == "devanagari":
+            skeleton.extend(_devanagari_run_skeleton(run))
+        elif bucket in _SANSCRIPT_SCHEME_MAP:
+            skeleton.extend(_sanscript_run_skeleton(run, _SANSCRIPT_SCHEME_MAP[bucket]))
+    return "".join(skeleton)
 
 
 def _collapse_legal_acronyms(tokens: list[str]) -> list[str]:
     output: list[str] = []
     index = 0
     while index < len(tokens):
-        for parts, replacement in _DOTTED_LEGAL_FORMS:
+        for parts, replacement in DOTTED_LEGAL_FORMS:
             if tuple(tokens[index:index + len(parts)]) == parts:
                 output.append(replacement)
                 index += len(parts)
@@ -117,15 +165,16 @@ def _collapse_legal_acronyms(tokens: list[str]) -> list[str]:
 
 
 def _repair_letter_digits(token: str) -> str:
-    """Repair digits embedded in a word, never a number or ordinal."""
+    """Repair digits embedded in a word, never a number, ordinal, or code."""
     if (
         len(token) < 4
         or token.isdigit()
         or not any(character.isalpha() for character in token)
         or any(character.isdigit() and character not in "01356" for character in token)
+        or _ORDINAL_OR_CODE_RE.match(token)
     ):
         return token
-    return token.translate(_LOOKALIKE_DIGITS)
+    return token.translate(LOOKALIKE_DIGITS)
 
 
 def _canonicalize_suffix_tokens(tokens: list[str]) -> list[str]:
@@ -133,9 +182,9 @@ def _canonicalize_suffix_tokens(tokens: list[str]) -> list[str]:
     output = [_repair_letter_digits(token) for token in tokens]
     output = ["st" if token == "saint" else token for token in output]
     for index, token in enumerate(output):
-        if token in _AMBIGUOUS_SUFFIXES and index != len(output) - 1:
+        if token in AMBIGUOUS_SUFFIXES and index != len(output) - 1:
             continue
-        output[index] = _SUFFIX_LOOKUP.get(token, token)
+        output[index] = SUFFIX_LOOKUP.get(token, token)
     return output
 
 
@@ -150,11 +199,13 @@ def normalize_name(name: str) -> str:
         raise TypeError("name must be a string")
 
     text = _TRAILING_ID_RE.sub("", name.strip())
-    text = _strip_latin_accents(text).casefold()
+    text = strip_latin_accents(text).casefold()
     text = text.replace("&", " and ")
-    # Indic vowel signs and viramas are Unicode marks rather than letters.
-    # Preserve them; treating every non-alphanumeric character as punctuation
-    # would silently corrupt names such as "आदित्य".
+    # Deleted, not spaced out: "McDonald's" -> "mcdonalds", not "mcdonald s".
+    for mark in APOSTROPHES:
+        text = text.replace(mark, "")
+    # Indic vowel signs and viramas are Unicode marks, not letters. Treating
+    # every non-alphanumeric character as punctuation would corrupt "आदित्य".
     tokens = "".join(
         char
         if char.isalnum() or unicodedata.category(char).startswith("M")
@@ -170,6 +221,10 @@ def _split_suffix(normalized_name: str) -> tuple[str, str]:
     tokens = normalized_name.split()
     suffix: list[str] = []
     while tokens and tokens[-1] in LEGAL_SUFFIXES:
+        suffix.append(tokens.pop())
+    # Only fires once a suffix was removed, so "Miller and Sons" is untouched.
+    # Folded into the suffix rather than discarded, so nothing is lost.
+    while tokens and suffix and tokens[-1] in TRAILING_CONNECTIVES:
         suffix.append(tokens.pop())
     suffix.reverse()
     return " ".join(tokens), " ".join(suffix)
@@ -198,7 +253,7 @@ def detect_script(name: str) -> str:
         scripts.add("latin")
     for char in name:
         codepoint = ord(char)
-        for script, start, end in _SCRIPT_RANGES:
+        for script, start, end in SCRIPT_RANGES:
             if start <= codepoint <= end and char.isalpha():
                 scripts.add(script)
                 break
@@ -239,4 +294,5 @@ def normalize_name_parts(name: str) -> NormalizedName:
         name_variants=variants,
         script=detect_script(name),
         is_website=website_match is not None,
+        phonetic_skeleton=_phonetic_skeleton(normalized),
     )
