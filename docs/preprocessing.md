@@ -333,11 +333,9 @@ Current result (2026-09-26):
    values.
 5. The next stage is candidate blocking. It must compare several safe views,
    measure recall ceiling overall/by country, and avoid `name_core`-only keys.
-   Note: `origin/blocking` and `origin/sathvika/features` already carry
-   unmerged drafts of blocking, pairwise features, and a trained
-   matcher/threshold — the real next step is reviewing and re-measuring those
-   against current `main` (which changed after they forked), not starting
-   from a blank slate.
+   `sathvika/features` (blocking drafts, pairwise features, a trained
+   matcher) was merged into `improvements` on 2026-09-26. Blocking and the
+   matcher still need re-measuring on this preprocessing.
 
 (Removed 2026-09-25: a fifth item here claimed the derived columns weren't
 cached via a CLI entry point yet. That's incorrect — `scripts/preprocess.py`

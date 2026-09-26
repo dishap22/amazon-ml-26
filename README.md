@@ -230,7 +230,8 @@ The detailed preprocessing evidence, decisions, validation metrics, and chronolo
 change log live in [docs/preprocessing.md](docs/preprocessing.md); update it in the same
 commit as every preprocessing change. The task contract is
 [docs/task.md](docs/task.md); the data nature/patterns writeup is
-[docs/data_overview.md](docs/data_overview.md).
+[docs/data_overview.md](docs/data_overview.md). Blocking and matching are in
+[docs/blocking.md](docs/blocking.md) and [docs/matching.md](docs/matching.md).
 
 ---
 

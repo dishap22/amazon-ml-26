@@ -10,7 +10,7 @@ import pyarrow as pa
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from business_entity_resolution.blocking.candidate_generation import (  # noqa: E402
-    generate_candidates,
+    build_target_index, generate_candidates, recall_ceiling, write_candidate_pairs,
 )
 from business_entity_resolution.blocking.exact_blocking import (  # noqa: E402
     STATE_STRATEGIES, STRATEGIES, SUBMITTED_STRATEGIES, block_keys, join_blocks,
@@ -226,6 +226,46 @@ def test_digit_tokens_shorter_than_the_floor_are_dropped():
     assert "India|UP|22" in keys
     # One digit is noise rather than a locality number: digit_min_len is 2.
     assert "India|UP|7" not in keys
+
+
+def test_target_index_matches_rebuilt_keys():
+    source2 = TARGETS.slice(0, 2)
+    source3 = TARGETS.slice(2, 2)
+    direct = generate_candidates(QUERIES, source2, source3, top_k=5)
+    indexed = generate_candidates(
+        QUERIES, source2, source3, top_k=5,
+        target_index=build_target_index(source2, source3),
+    )
+    assert indexed == direct
+
+
+def test_candidate_file_rejects_a_non_source_id():
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "candidate_pairs.tsv"
+        try:
+            write_candidate_pairs({"S1-1": ["S4-1"]}, path)
+        except ValueError as error:
+            assert "S4-1" in str(error)
+        else:
+            raise AssertionError("a non Source 2/3 id should be rejected")
+
+
+def test_candidate_file_keeps_every_source1_row_and_rank_order(tmp_path=None):
+    from pathlib import Path
+    import tempfile
+    pairs = {"S1-1": ["S3-2", "S2-1", "S2-1"]}
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "candidate_pairs.tsv"
+        write_candidate_pairs(pairs, path, source1_ids=["S1-1", "S1-2"])
+        text = path.read_text(encoding="utf-8")
+    assert text == (
+        "source1_entity_id\tcandidate_entity_ids\n"
+        "S1-1\tS3-2,S2-1\n"
+        "S1-2\t\n"
+    )
+    assert recall_ceiling(pairs, {"S1-1": {"S2-1", "S9-9"}, "S1-2": set()}) == 0.5
 
 
 def test_unknown_strategy_raises():

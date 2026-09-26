@@ -262,8 +262,9 @@ python scripts/blocking_experiments.py --sample 50000 --max-block 50 200 \
   sample and seed.
 - **Fuzzy pass: TF-IDF cosine vs MinHash-LSH.** `fuzzy_blocking.py` is a stub;
   `scikit-learn==1.5.2` and `datasketch==1.6.5` are pinned.
-- **The submission file is not written.** `write_candidate_pairs()` and
-  `recall_ceiling()` both raise `NotImplementedError`.
+- **The submission file is written but not yet from a final recipe.**
+  `write_candidate_pairs()` writes every Source 1 row and rejects non-S2/S3
+  IDs; `recall_ceiling()` works. Both came from `sathvika/features`.
 - **Is the no-address population worth chasing?** 4.7% of pairs, nothing but a
   possibly-misspelled name. Measure the "no address" stratum before investing.
 - **"Smaller list" definition** — total pairs is what costs compute, average per
