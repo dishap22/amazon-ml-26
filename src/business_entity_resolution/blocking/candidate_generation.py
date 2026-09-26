@@ -135,7 +135,7 @@ def rank_scores(queries, targets, query_rows, target_rows, votes, *,
     return scores + 20.0 * np.asarray(votes, np.float64)
 
 
-def generate_candidates(
+def generate_ranked_candidates(
     source1_records,
     source2_records,
     source3_records,
@@ -144,11 +144,12 @@ def generate_candidates(
     max_block: int = SUBMITTED_MAX_BLOCK,
     top_k: int = SUBMITTED_TOP_K,
     target_index: TargetIndex | None = None,
-) -> dict[str, list[str]]:
-    """Return the ranked final candidate IDs for every Source 1 entity.
+) -> dict[str, list[tuple[str, int]]]:
+    """Return ranked ``(candidate_id, vote_count)`` pairs for every Source 1 entity.
 
-    The list is shortest-first in rank order and contains at most ``top_k``
-    IDs. Source 1 entities with no surviving candidate map to an empty list.
+    Best score first, at most ``top_k`` candidates. The vote count is how
+    many strategies found that pair. An entity with nothing left maps to an
+    empty list.
     """
     queries = _table(source1_records)
     if target_index is None:
@@ -163,7 +164,7 @@ def generate_candidates(
         queries, targets, strategies, max_block, target_index,
     )
     source_ids = queries["entity_id"].to_pylist()
-    ranked = {entity_id: [] for entity_id in source_ids}
+    ranked: dict[str, list[tuple[str, int]]] = {entity_id: [] for entity_id in source_ids}
     if len(query_rows) == 0:
         return ranked
     score = rank_scores(
@@ -181,9 +182,41 @@ def generate_candidates(
             previous = query
         if kept >= top_k:
             continue
-        ranked[source_ids[query]].append(target_ids[int(target_rows[index])])
+        ranked[source_ids[query]].append(
+            (target_ids[int(target_rows[index])], int(votes[index]))
+        )
         kept += 1
     return ranked
+
+
+def generate_candidates(
+    source1_records,
+    source2_records,
+    source3_records,
+    *,
+    strategies=SUBMITTED_STRATEGIES,
+    max_block: int = SUBMITTED_MAX_BLOCK,
+    top_k: int = SUBMITTED_TOP_K,
+    target_index: TargetIndex | None = None,
+) -> dict[str, list[str]]:
+    """Return the ranked final candidate IDs for every Source 1 entity.
+
+    The list is best-score first and contains at most ``top_k`` IDs. Source 1
+    entities with no surviving candidate map to an empty list.
+    """
+    ranked = generate_ranked_candidates(
+        source1_records,
+        source2_records,
+        source3_records,
+        strategies=strategies,
+        max_block=max_block,
+        top_k=top_k,
+        target_index=target_index,
+    )
+    return {
+        entity_id: [candidate_id for candidate_id, _votes in rows]
+        for entity_id, rows in ranked.items()
+    }
 
 
 def check_id_list(source_id: str, other_ids, *, source1_ids: set[str] | None = None) -> None:

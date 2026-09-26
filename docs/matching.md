@@ -127,22 +127,23 @@ Most important first. Tick an item in the commit that fixes it.
 - [x] Training and tests share `suffix_agreement` and `as_text`.
 - [x] A missing legal suffix is unknown in `name_suffix_agree`, not a disagreement.
 - [x] The booster is stored with XGBoost's own bytes, not a pickled sklearn wrapper.
-- [ ] Retrain on the all-16, top-50 candidates (blocking changed on
-  2026-09-26), then score the holdout keeping only ranks under 20, 30 and 50.
-  Report the real macro F0.5 for each so blocking can fix K. Blocking needs
-  `name_script` and `name_phonetic_skeleton`, so rebuild the train cache
-  with the 2026-09-26 preprocessing first.
+- [ ] Rerun the list-length comparison on the all-16 candidates with the
+  skeleton ranking. The comparison in
+  `reports/matcher_holdout_26sep2026.pdf` (top 20 0.914, top 30 0.915,
+  top 50 0.919) used the name-only ranking, which cut most cross-script true
+  pairs from the top 20. The new ranking keeps 0.946 of true pairs in the
+  top 20 (was 0.920), so the gap to top 50 may close.
 - [ ] Rerun the 20k holdout on the 2026-09-26 preprocessing and the latest
   feature code, and replace the table above.
 - [ ] Train on more than the 20k default sample.
 - [ ] France: mask state, city, and postal code on some training pairs, and
   decide where the IDF weights are fit. Fitting them on the scored split's own
   names needs a team decision because it reads test names.
-- [ ] Add a skeleton-similarity feature for names in different scripts,
-  reusing `coarse_skeleton()` from `blocking/exact_blocking.py` so blocking
-  and features apply the same rules. The name features score these pairs
-  about 0. Blocking now keeps 77% of cross-script true pairs in the top 20
-  (up from 42%), and the matcher has to recognise them.
+- [ ] Compare coarse skeletons in the phonetic feature, using
+  `coarse_skeleton()` from `blocking/exact_blocking.py`, so blocking and
+  features apply the same rules. The feature uses the raw skeleton today. In
+  blocking, the coarse one made about 3× as many missed cross-script pairs
+  identical (638 against 218).
 - [ ] Add features: character n-gram TF-IDF, `token_set_ratio`, the glued name,
   DBA variants, fuzzy house number, and candidate context (rank, blocking
   votes, similarity to the entity's other strong candidates).

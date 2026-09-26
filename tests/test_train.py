@@ -10,7 +10,9 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from business_entity_resolution.features.feature_builder import FEATURE_COLUMNS  # noqa: E402
+from business_entity_resolution.features.feature_builder import (  # noqa: E402
+    BASELINE_COLUMNS, FEATURE_COLUMNS,
+)
 from business_entity_resolution.models import (  # noqa: E402
     Matcher, fit_from_chunks, train_matcher, train_validation_split, tune_threshold,
 )
@@ -94,6 +96,7 @@ def test_matcher_trains_on_train_entities_only_and_roundtrips(tmp_path=None):
         loaded = Matcher.load(path)
     assert loaded.threshold == matcher.threshold
     assert loaded.token_weights == matcher.token_weights
+    assert loaded.feature_columns == list(FEATURE_COLUMNS)
     assert np.allclose(loaded.predict_proba(frame), probabilities)
 
 
@@ -126,6 +129,15 @@ def test_matching_file_uses_lf_and_keeps_singletons():
     assert "\r" not in text
 
 
+def test_matcher_saved_before_the_extra_columns_keeps_the_baseline_list():
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "old.pkl"
+        with path.open("wb") as handle:
+            pickle.dump({"model": None, "threshold": 0.4, "token_weights": {"__unseen__": 1.0}}, handle)
+        loaded = Matcher.load(path)
+    assert loaded.feature_columns == list(BASELINE_COLUMNS)
+
+
 def test_chunked_fit_reads_training_rows_only():
     rows = []
     for index in range(30):
@@ -147,7 +159,16 @@ def test_chunked_fit_reads_training_rows_only():
             {"n_estimators": 15, "max_depth": 2, "learning_rate": 0.3, "min_child_weight": 1, "seed": 1},
         )
         probabilities = matcher.predict_proba(frame[FEATURE_COLUMNS])
+        subset = fit_from_chunks(
+            [first, second],
+            {"n_estimators": 15, "max_depth": 2, "learning_rate": 0.3, "min_child_weight": 1, "seed": 1},
+            columns=["name_exact", "addr_jaccard"],
+        )
+        subset_probabilities = subset.predict_proba(frame)
     assert probabilities[::2].mean() > probabilities[1::2].mean()
+    assert subset.feature_columns == ["name_exact", "addr_jaccard"]
+    assert len(subset_probabilities) == len(frame)
+    assert subset_probabilities[::2].mean() > subset_probabilities[1::2].mean()
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ Usage:
 """
 
 import argparse
+import json
 import sys
 import time
 from pathlib import Path
@@ -23,13 +24,13 @@ import pyarrow.parquet as pq
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from business_entity_resolution.blocking.candidate_generation import (  # noqa: E402
-    build_target_index, generate_candidates,
+    build_target_index, generate_ranked_candidates,
 )
 from business_entity_resolution.evaluation.evaluate import (  # noqa: E402
-    error_breakdown, format_report, macro_fbeta, macro_fbeta_by_group,
+    candidate_report, error_breakdown, format_report, macro_fbeta, macro_fbeta_by_group,
 )
 from business_entity_resolution.features import (  # noqa: E402
-    FEATURE_COLUMNS, build_features, build_labels, fit_token_weights, iter_pairs,
+    BASELINE_COLUMNS, FEATURE_COLUMNS, build_features, build_labels, fit_token_weights,
 )
 from business_entity_resolution.models.matcher import (  # noqa: E402
     cross_fit_decisions, decisions_at_threshold, tune_threshold,
@@ -40,12 +41,13 @@ from business_entity_resolution.models.train import (  # noqa: E402
 
 READ_COLUMNS = [
     "entity_id", "country", "name_norm", "name_core", "name_glued", "name_variants",
-    "legal_suffix", "address_norm", "house_number", "city", "state", "postal_code",
-    "address_missing", "name_script", "name_phonetic_skeleton",
+    "legal_suffix", "name_phonetic_skeleton", "name_script", "address_norm", "house_number", "city",
+    "state", "postal_code", "address_missing",
 ]
 FEATURE_FIELDS = [
     "entity_id", "country", "name_norm", "name_core", "legal_suffix",
-    "address_norm", "house_number", "city", "state", "postal_code", "address_missing",
+    "name_phonetic_skeleton", "name_script", "address_norm", "house_number", "city", "state",
+    "postal_code", "address_missing",
 ]
 
 
@@ -61,6 +63,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--chunk-size", default=20_000, type=int,
                         help="Source 1 entities per feature parquet.")
     parser.add_argument("--chunk-dir", default="data/cache/train/feature_chunks", type=Path)
+    parser.add_argument(
+        "--compare",
+        action="store_true",
+        help="On this sample, score top 20, 30 and 50, then each added feature.",
+    )
     return parser.parse_args()
 
 
@@ -102,18 +109,158 @@ def lookup_for(queries: pa.Table, targets: pa.Table, candidates: dict[str, list[
 def write_chunk(path, queries, truth_table, weights, val_ids, target_index) -> dict[str, set[str]]:
     entity_ids = queries["entity_id"].to_pylist()
     ground_truth = truth_for(truth_table, entity_ids)
-    candidates = generate_candidates(queries, None, None, target_index=target_index)
-    pairs = list(iter_pairs(candidates))
+    ranked = generate_ranked_candidates(queries, None, None, target_index=target_index)
+    candidates = {
+        entity_id: [candidate_id for candidate_id, _vote in rows]
+        for entity_id, rows in ranked.items()
+    }
+    pairs = []
+    votes = []
+    ranks = []
+    for entity_id, rows in ranked.items():
+        for rank, (candidate_id, vote) in enumerate(rows, start=1):
+            if vote < 1:
+                raise ValueError(f"{entity_id} {candidate_id} has {vote} blocking votes")
+            pairs.append((entity_id, candidate_id))
+            votes.append(vote)
+            ranks.append(rank)
     if pairs:
-        features = build_features(pairs, lookup_for(queries, target_index.table, candidates), weights)
+        features = build_features(
+            pairs, lookup_for(queries, target_index.table, candidates), weights, votes=votes,
+        )
         features[FEATURE_COLUMNS] = features[FEATURE_COLUMNS].astype("float32")
         features["source1_entity_id"] = [source_id for source_id, _ in pairs]
         features["candidate_entity_id"] = [candidate_id for _, candidate_id in pairs]
+        features["candidate_rank"] = ranks
         features["label"] = build_labels(pairs, ground_truth).astype("float32")
         features["is_val"] = [source_id in val_ids for source_id, _ in pairs]
         path.parent.mkdir(parents=True, exist_ok=True)
         features.to_parquet(path, index=False)
     return {entity_id: ground_truth[entity_id] for entity_id in entity_ids if entity_id in val_ids}
+
+
+def held_out_rows(paths) -> pd.DataFrame:
+    parts = []
+    for path in paths:
+        frame = pd.read_parquet(path)
+        held_out = frame[frame["is_val"].astype(bool)]
+        if not held_out.empty:
+            parts.append(held_out)
+    if not parts:
+        return pd.DataFrame()
+    return pd.concat(parts, ignore_index=True)
+
+
+def score_slice(matcher, held, truth, countries, seed, k=None) -> dict:
+    """Cross-fit macro F0.5 on held-out entities, optionally keeping rank <= k."""
+    frame = held if k is None else held[held["candidate_rank"] <= k]
+    if frame.empty:
+        probabilities = np.empty(0)
+        groups: list[str] = []
+        candidate_ids: list[str] = []
+    else:
+        probabilities = matcher.predict_proba(frame)
+        groups = frame["source1_entity_id"].tolist()
+        candidate_ids = frame["candidate_entity_id"].tolist()
+    predicted, thresholds = cross_fit_decisions(
+        probabilities, groups, candidate_ids, truth, seed,
+    )
+    tuned = tune_threshold(probabilities, groups, candidate_ids, truth)
+    lists: dict[str, set[str]] = {}
+    for entity_id, candidate_id in zip(groups, candidate_ids):
+        lists.setdefault(entity_id, set()).add(candidate_id)
+    ceiling = candidate_report(lists, truth)
+    return {
+        "k": 50 if k is None else k,
+        "score": macro_fbeta(predicted, truth),
+        "in_sample": macro_fbeta(
+            decisions_at_threshold(probabilities, groups, candidate_ids, tuned), truth,
+        ),
+        "thresholds": thresholds,
+        "tuned": tuned,
+        "by_country": macro_fbeta_by_group(predicted, truth, countries),
+        "breakdown": error_breakdown(predicted, truth),
+        "oracle": ceiling["oracle_fbeta"],
+        "recall_ceiling": ceiling["recall_ceiling"],
+        "candidates_per_entity": ceiling["candidate_pairs"] / len(truth),
+    }
+
+
+def format_slice(name: str, result: dict) -> str:
+    country = " ".join(
+        f"{label} {score:.4f}" for label, score in result["by_country"].items()
+    )
+    breakdown = result["breakdown"]
+    return (
+        f"{name}  K={result['k']}  holdout {result['score']:.4f}  "
+        f"in-sample {result['in_sample']:.4f}  oracle {result['oracle']:.4f}  "
+        f"recall ceiling {result['recall_ceiling']:.4f}  "
+        f"cand/ent {result['candidates_per_entity']:.2f}  "
+        f"pair P {breakdown['pair_precision']:.4f}  pair R {breakdown['pair_recall']:.4f}  "
+        f"thresholds {result['thresholds'][0]:.4f}/{result['thresholds'][1]:.4f}  {country}"
+    )
+
+
+def compare_models(paths, held, truth, countries, weights, args) -> int:
+    """One fit per feature set. List length is scored on the baseline and the full set."""
+    previous_four = [
+        *BASELINE_COLUMNS,
+        "name_token_set", "addr_house_similar", "blocking_votes", "name_phonetic",
+    ]
+    specs = [
+        ("baseline", list(BASELINE_COLUMNS), (20, 30, 50)),
+        ("plus name_token_set", [*BASELINE_COLUMNS, "name_token_set"], (50,)),
+        ("plus addr_house_similar", [*BASELINE_COLUMNS, "addr_house_similar"], (50,)),
+        ("plus blocking_votes", [*BASELINE_COLUMNS, "blocking_votes"], (50,)),
+        ("plus name_phonetic", [*BASELINE_COLUMNS, "name_phonetic"], (50,)),
+        ("plus addr_token_set", [*BASELINE_COLUMNS, "addr_token_set"], (50,)),
+        ("plus name_script_differs", [*BASELINE_COLUMNS, "name_script_differs"], (50,)),
+        ("previous four", previous_four, (50,)),
+        ("all six", list(FEATURE_COLUMNS), (20, 30, 50)),
+    ]
+    lines = []
+    rows = []
+    out_dir = args.model_out.parent / "compare"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    config = {"n_estimators": args.n_estimators, "seed": args.seed, "token_weights": weights}
+    for name, columns, cutoffs in specs:
+        print(f"fitting {name}", flush=True)
+        matcher = fit_from_chunks(paths, config, columns=columns)
+        for cutoff in cutoffs:
+            result = score_slice(matcher, held, truth, countries, args.seed, cutoff)
+            if cutoff == cutoffs[-1]:
+                matcher.threshold = result["tuned"]
+            line = format_slice(name, result)
+            print(line, flush=True)
+            lines.append(line)
+            breakdown = result["breakdown"]
+            rows.append({
+                "name": name,
+                "k": int(result["k"]),
+                "holdout": result["score"],
+                "in_sample": result["in_sample"],
+                "oracle": result["oracle"],
+                "recall_ceiling": result["recall_ceiling"],
+                "candidates_per_entity": result["candidates_per_entity"],
+                "pair_precision": breakdown["pair_precision"],
+                "pair_recall": breakdown["pair_recall"],
+                "india": result["by_country"].get("India"),
+                "us": result["by_country"].get("US"),
+                "thresholds": result["thresholds"],
+                "score_lost_partial": breakdown.get("score_lost_partial_overlap"),
+                "score_lost_empty": breakdown.get("score_lost_predicted_empty"),
+                "score_lost_singleton": breakdown.get("score_lost_singleton_false_merge"),
+            })
+        safe = name.replace(" ", "_")
+        matcher.save(out_dir / f"{safe}.pkl")
+    report = args.model_out.with_name("holdout_compare.txt")
+    report.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    payload = {"sample": args.sample, "seed": args.seed, "rows": rows}
+    json_path = args.model_out.with_name("holdout_compare.json")
+    json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    print(f"wrote {report}")
+    print(f"wrote {json_path}")
+    return 0
 
 
 def main() -> int:
@@ -151,6 +298,12 @@ def main() -> int:
         if path.exists():
             paths.append(path)
     print(f"{len(paths)} feature chunks", flush=True)
+
+    if args.compare:
+        held = held_out_rows(paths)
+        compare_models(paths, held, val_truth, countries, weights, args)
+        print(f"compare finished in {time.perf_counter() - started:.0f}s")
+        return 0
 
     print("fitting", flush=True)
     matcher = fit_from_chunks(

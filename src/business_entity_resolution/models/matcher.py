@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from business_entity_resolution.evaluation.evaluate import macro_fbeta
+from business_entity_resolution.features.feature_builder import BASELINE_COLUMNS, FEATURE_COLUMNS
 
 
 DEFAULT_XGB = {
@@ -37,10 +38,17 @@ class Matcher:
     them the column is all missing and the model sees inputs it never trained on.
     """
 
-    def __init__(self, model=None, threshold: float = 0.5, token_weights: dict[str, float] | None = None):
+    def __init__(
+        self,
+        model=None,
+        threshold: float = 0.5,
+        token_weights: dict[str, float] | None = None,
+        feature_columns: list[str] | None = None,
+    ):
         self.model = model
         self.threshold = threshold
         self.token_weights = token_weights
+        self.feature_columns = list(feature_columns) if feature_columns is not None else None
 
     def fit(self, features, labels, config: dict | None = None) -> "Matcher":
         """Train the pair classifier. Missing feature values stay missing."""
@@ -50,6 +58,9 @@ class Matcher:
         if config:
             settings.update(config)
         seed = int(settings.pop("seed", 42))
+        self.feature_columns = (
+            list(features.columns) if hasattr(features, "columns") else list(FEATURE_COLUMNS)
+        )
         self.model = xgb.XGBClassifier(random_state=seed, **settings)
         self.model.fit(np.asarray(features, dtype=np.float64), np.asarray(labels))
         return self
@@ -62,6 +73,11 @@ class Matcher:
             return np.empty(0, dtype=np.float64)
         import xgboost as xgb
 
+        if self.feature_columns is not None and hasattr(features, "columns"):
+            missing = [name for name in self.feature_columns if name not in features.columns]
+            if missing:
+                raise ValueError(f"feature frame is missing {missing}")
+            features = features[self.feature_columns]
         matrix = np.asarray(features, dtype=np.float32)
         if isinstance(self.model, xgb.Booster):
             names = list(features.columns) if hasattr(features, "columns") else None
@@ -88,6 +104,7 @@ class Matcher:
         payload = {
             "threshold": self.threshold,
             "token_weights": self.token_weights,
+            "feature_columns": list(self.feature_columns or BASELINE_COLUMNS),
         }
         booster = self._booster()
         if booster is not None:
@@ -118,6 +135,7 @@ class Matcher:
             model=model,
             threshold=float(payload["threshold"]),
             token_weights=payload["token_weights"],
+            feature_columns=list(payload.get("feature_columns") or BASELINE_COLUMNS),
         )
 
 

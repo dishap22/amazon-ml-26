@@ -10,8 +10,8 @@ import pyarrow as pa
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from business_entity_resolution.blocking.candidate_generation import (  # noqa: E402
-    build_target_index, generate_candidates, rank_scores, recall_ceiling,
-    write_candidate_pairs,
+    build_target_index, generate_candidates, generate_ranked_candidates, rank_scores,
+    recall_ceiling, write_candidate_pairs,
 )
 from business_entity_resolution.blocking.exact_blocking import (  # noqa: E402
     STATE_STRATEGIES, STRATEGIES, SUBMITTED_STRATEGIES, block_keys, coarse_skeleton,
@@ -107,6 +107,17 @@ def test_max_block_drops_oversized_blocks_but_keeps_small_ones():
     assert join(0)[0] == set()
     # sizes reports the blocks as they were, before the cap removed any.
     assert all(join(cap)[1] == [1, 2] for cap in (None, 0, 1, 2))
+
+
+def test_ranked_candidates_keep_vote_counts_beside_the_same_ids():
+    empty = TARGETS.slice(0, 0)
+    ranked = generate_ranked_candidates(QUERIES, TARGETS, empty, top_k=5)
+    plain = generate_candidates(QUERIES, TARGETS, empty, top_k=5)
+    for entity_id, rows in ranked.items():
+        assert [candidate_id for candidate_id, _votes in rows] == plain[entity_id]
+        assert all(votes >= 1 for _candidate_id, votes in rows)
+    prime = dict(ranked["S1-1"])
+    assert prime["S2-1"] >= 2
 
 
 def test_submitted_recipe_uses_every_strategy_and_ranks_matches():

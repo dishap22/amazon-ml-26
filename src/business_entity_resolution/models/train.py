@@ -81,12 +81,13 @@ def train_matcher(
 class FeatureChunkIter:
     """Yields training rows from feature parquet chunks, one file at a time."""
 
-    def __init__(self, paths):
+    def __init__(self, paths, columns=None):
         import xgboost as xgb
 
         class _Iter(xgb.DataIter):
-            def __init__(self, files):
+            def __init__(self, files, feature_columns):
                 self.files = [Path(path) for path in files]
+                self.feature_columns = list(feature_columns)
                 self.index = 0
                 super().__init__()
 
@@ -97,26 +98,31 @@ class FeatureChunkIter:
                 while self.index < len(self.files):
                     path = self.files[self.index]
                     self.index += 1
-                    table = pq.read_table(path, columns=[*FEATURE_COLUMNS, "label", "is_val"])
+                    table = pq.read_table(path, columns=[*self.feature_columns, "label", "is_val"])
                     table = table.filter(pc.equal(table["is_val"], False))
                     if table.num_rows == 0:
                         continue
-                    frame = table.select([*FEATURE_COLUMNS, "label"]).to_pandas()
-                    input_data(data=frame[FEATURE_COLUMNS], label=frame["label"])
+                    frame = table.select([*self.feature_columns, "label"]).to_pandas()
+                    input_data(data=frame[self.feature_columns], label=frame["label"])
                     return 1
                 return 0
 
-        self._iter = _Iter(paths)
+        self._iter = _Iter(paths, columns or FEATURE_COLUMNS)
 
     @property
     def iterator(self):
         return self._iter
 
 
-def fit_from_chunks(paths, config: dict | None = None) -> Matcher:
-    """Fit the trees on training rows stored in feature parquet chunks."""
+def fit_from_chunks(paths, config: dict | None = None, columns=None) -> Matcher:
+    """Fit the trees on training rows stored in feature parquet chunks.
+
+    ``columns`` selects which feature columns the trees see. The saved
+    matcher remembers that list so prediction uses the same ones.
+    """
     import xgboost as xgb
 
+    feature_columns = list(columns or FEATURE_COLUMNS)
     settings = dict(DEFAULT_XGB)
     if config:
         settings.update(config)
@@ -126,7 +132,7 @@ def fit_from_chunks(paths, config: dict | None = None) -> Matcher:
     settings.pop("eval_metric", None)
     settings.pop("tree_method", None)
     threads = settings.pop("n_jobs", -1)
-    iterator = FeatureChunkIter(paths).iterator
+    iterator = FeatureChunkIter(paths, feature_columns).iterator
     matrix = xgb.QuantileDMatrix(iterator)
     booster = xgb.train(
         {
@@ -144,6 +150,10 @@ def fit_from_chunks(paths, config: dict | None = None) -> Matcher:
         matrix,
         num_boost_round=rounds,
     )
-    matcher = Matcher(model=booster, token_weights=settings.pop("token_weights", None))
+    matcher = Matcher(
+        model=booster,
+        token_weights=settings.pop("token_weights", None),
+        feature_columns=feature_columns,
+    )
     matcher.seed = seed
     return matcher

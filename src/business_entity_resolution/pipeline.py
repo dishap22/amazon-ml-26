@@ -92,10 +92,10 @@ def run_pipeline(
     """
     from business_entity_resolution.blocking.candidate_generation import (
         build_target_index,
-        generate_candidates,
+        generate_ranked_candidates,
         write_candidate_pairs,
     )
-    from business_entity_resolution.features import FEATURE_COLUMNS, build_features, iter_pairs
+    from business_entity_resolution.features import build_features
     from business_entity_resolution.models.matcher import Matcher, decisions_at_threshold
 
     if matcher is None:
@@ -108,8 +108,8 @@ def run_pipeline(
     cache_dir = Path(cache_dir) if cache_dir else Path(data_dir).parent / "cache" / split
     columns = [
         "entity_id", "country", "name_norm", "name_core", "name_glued", "name_variants",
-        "legal_suffix", "address_norm", "house_number", "city", "state", "postal_code",
-        "address_missing", "name_script", "name_phonetic_skeleton",
+        "legal_suffix", "name_phonetic_skeleton", "name_script", "address_norm", "house_number", "city",
+        "state", "postal_code", "address_missing",
     ]
     source1 = pq.read_table(cache_dir / "preprocessed_source1.parquet", columns=columns)
     source2 = pq.read_table(cache_dir / "preprocessed_source2.parquet", columns=columns)
@@ -122,13 +122,23 @@ def run_pipeline(
     predicted: dict[str, set[str]] = {}
     feature_fields = [
         "entity_id", "country", "name_norm", "name_core", "legal_suffix",
-        "address_norm", "house_number", "city", "state", "postal_code", "address_missing",
+        "name_phonetic_skeleton", "name_script", "address_norm", "house_number", "city", "state",
+        "postal_code", "address_missing",
     ]
+    model_columns = list(matcher.feature_columns or [])
     for start in range(0, len(source1), chunk_size):
         queries = source1.slice(start, chunk_size)
-        found = generate_candidates(queries, None, None, target_index=target_index)
+        ranked = generate_ranked_candidates(queries, None, None, target_index=target_index)
+        pairs = []
+        votes = []
+        found: dict[str, list[str]] = {}
+        for entity_id, rows in ranked.items():
+            found[entity_id] = []
+            for candidate_id, vote in rows:
+                found[entity_id].append(candidate_id)
+                pairs.append((entity_id, candidate_id))
+                votes.append(vote)
         candidates.update(found)
-        pairs = list(iter_pairs(found))
         if not pairs:
             continue
         needed = pa.array(sorted({candidate_id for _, candidate_id in pairs}))
@@ -136,9 +146,11 @@ def run_pipeline(
             queries.select(feature_fields),
             target_index.table.filter(pc.is_in(target_index.table["entity_id"], needed)).select(feature_fields),
         ]).to_pandas().drop_duplicates("entity_id").set_index("entity_id")
-        features = build_features(pairs, lookup, matcher.token_weights)
+        features = build_features(pairs, lookup, matcher.token_weights, votes=votes)
+        if model_columns:
+            features = features[model_columns]
         predicted.update(decisions_at_threshold(
-            matcher.predict_proba(features[FEATURE_COLUMNS]),
+            matcher.predict_proba(features),
             [source_id for source_id, _ in pairs],
             [candidate_id for _, candidate_id in pairs],
             matcher.threshold,
