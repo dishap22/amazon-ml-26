@@ -1,8 +1,8 @@
 # Work plan — agree before the next stage
 
 Status: **pairwise features and a first matcher are on `sathvika/features`.**
-`features-fixes` adds two fixes on top of it: saved token weights and an
-honest holdout score. That work starts from the frozen blocking recipe on
+The matcher saves its token weights and reports an honest holdout score. That
+work starts from the frozen blocking recipe on
 `blocking`. Preprocessing is on `main`. Nothing can write a test submission
 yet. The open items from the features review are listed under Stage 4.
 
@@ -34,7 +34,7 @@ match.
 | Blocking recipe | Blocking teammates | Measured and wired on `blocking`; accept before features |
 | `candidate_pairs.tsv` writer | Sathvika | Implemented on `sathvika/features`; full file not generated yet |
 | Pairwise features | Sathvika | Column order frozen on `sathvika/features`; not yet measured |
-| Matcher and threshold | Sathvika, Disha | 20k-sample holdout on `features-fixes`; not the full train fit |
+| Matcher and threshold | Sathvika, Disha | 20k-sample holdout on `sathvika/features`; not the full train fit |
 | Test prediction (`predict.py`, `run_pipeline`) | Open | Stubs. No submission can be written yet |
 | Validation, write-up, zip | Whole team | Not started |
 
@@ -226,7 +226,7 @@ printed next to it for comparison.
 
 Command: `python scripts/train.py --sample 20000 --seed 42`
 
-Measured on 26 Sep 2026 on `features-fixes`: 20,000 Source 1 entities, all
+Measured on 26 Sep 2026 on `sathvika/features`: 20,000 Source 1 entities, all
 Source 2/3 targets, 16,000 fit / 4,000 holdout.
 
 | Holdout macro F0.5 | Overall | India | US |
@@ -259,9 +259,9 @@ Upload only the four preprocessed train files. Test files stay closed.
 
 Most important first. Tick an item in the commit that fixes it.
 
-- [x] Save the token weights with the matcher (`features-fixes`).
+- [x] Save the token weights with the matcher.
 - [x] Report the holdout score at thresholds the scored entities did not
-  choose (`features-fixes`).
+  choose.
 - [ ] Write `scripts/predict.py`, `run_pipeline`, and `write_matching_results`.
   The matching writer needs `newline="
 "`, like the candidate writer.
