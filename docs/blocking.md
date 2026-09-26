@@ -74,32 +74,35 @@ recall while dragging in look-alikes loses us points.
 
 ## The recipe: what is built, and what is submitted
 
-**`STRATEGIES` holds 15 keys. `SUBMITTED_STRATEGIES` names 8 of them.** Stated
-here and nowhere else, so the two counts cannot drift apart.
+**`STRATEGIES` holds 15 keys, and `SUBMITTED_STRATEGIES` names all 15.**
+`SUBMITTED_MAX_BLOCK = 50`, `SUBMITTED_TOP_K = 50`. These are the defaults of
+`generate_candidates()`, spelled out rather than taken from `STRATEGIES`, so a
+new experimental key cannot change the submission.
 
-- The submitted 8, in order: `name_exact`, `core_state`, `glued_state`,
-  `variants_state`, `name_token_state`, `name_prefix_state`, `name_token_city`,
-  `house_street`. With `SUBMITTED_MAX_BLOCK = 50`, `SUBMITTED_TOP_K = 50`.
-- They are the defaults of `generate_candidates()`, spelled out rather than
-  sliced from `STRATEGIES`, so a new experimental key cannot change the
-  submission.
-- Excluded, measured and too expensive: `house_city`, `address_token_state`,
-  `address_token`.
-- Excluded, not yet measured: `house_street_num`, `address_token_state_num`,
-  `glued`, `name_token_house`.
+Measured on 2026-09-26 with the 2026-09-26 preprocessing: 50,000 Source 1
+entities against all 10.3M Source 2/3 records, cap 50, ranked by name +
+address + votes, two seeds (2026 / 7):
 
-Measured for the freeze — 50,000 Source 1 entities against all 10.3M Source 2/3
-records, cap 50, two seeds (2026 / 7), recorded with commit `47126d4`:
-
-| Stage | Recall | Oracle F₀.₅ | Candidates per entity |
+| Setup | Recall | Oracle F₀.₅ | Candidates per entity |
 | --- | ---: | ---: | ---: |
-| union of the submitted keys | 0.918 / 0.919 | 0.964 / 0.965 | 50.4 / 50.6 |
-| then top 50 by name + address + votes | 0.900 / 0.900 | 0.954 / 0.954 | 36.6 / 36.6 |
+| union of all 15 | 0.958 / 0.958 | 0.984 / 0.984 | 79.3 / 79.3 |
+| top 20 | 0.920 / 0.921 | 0.965 / 0.966 | 19.6 / 19.6 |
+| top 30 | 0.930 / 0.930 | 0.970 / 0.970 | 28.8 / 28.8 |
+| **top 50 (submitted)** | **0.943 / 0.943** | **0.977 / 0.976** | **45.1 / 45.1** |
+| earlier 8-key recipe, top 50 (seed 2026) | 0.904 | 0.956 | 37.3 |
 
-- Two seeds agree to 0.2 points, so the choice is not a seed artefact.
-- The top-50 cut costs ~1.8 points of recall and removes ~14 candidates.
-- Before the cut, by country: **US 0.956** recall at 43 candidates, **India
-  0.863** at 61. The India gap is the largest known hole.
+- The two seeds agree to 0.1 points.
+- Union recall by country: India 0.926, US 0.979 (seed 2026).
+- K is 50 only until the matcher is trained on these candidates and scored at
+  K = 20, 30, and 50. Pick K by real holdout macro F₀.₅. Top 20 already beats
+  the earlier recipe with about half the list.
+- A trimmed 9-key recipe that dropped the keys adding no new pairs lost to
+  all 15 at every K (top 20: 0.908 against 0.920 recall). Those keys find the
+  true pairs again, and the 20-point vote bonus keeps them above the cut.
+  Judge a key by recall after the cut, not only by new pairs in the union.
+
+The first freeze (8 keys, commit `47126d4`, old preprocessing) measured 0.900
+recall, 0.954 oracle F₀.₅ and 36.6 candidates per entity at top 50.
 
 ## Routing
 
@@ -115,35 +118,32 @@ records, cap 50, two seeds (2026 / 7), recorded with commit `47126d4`:
 
 ## What each pass buys, and at what price
 
-Recall per candidate is the lens, not standalone recall. Same 50k sample
-against all 10.3M targets, so group sizes are real:
+Seed 2026, 50k sample against all 10.3M targets, cap 50, 2026-09-26
+preprocessing. "Alone" is the key on its own. "Adds" is what the union of
+all 15 loses when only that key is removed (before the top-K cut).
 
-| Strategy | Recall | Candidates | Recall per candidate |
-| --- | ---: | ---: | ---: |
-| `variants_state` | 0.32 | 2 | **0.160** |
-| `core_state` | 0.47 | 5 | **0.094** |
-| `glued_state` | 0.50 | 6 | **0.083** |
-| `house_city` † | 0.39 | 10 | 0.039 |
-| `name_exact` | 0.30 | 10 | 0.030 |
-| `house_street` † | 0.67 | 36 | 0.019 |
-| `name_token_city` | 0.47 | 33 | 0.014 |
-| `name_prefix_state` | 0.48 | 36 | 0.013 |
-| `address_token` | 0.34 | 32 | 0.011 |
-| `address_token_state` | 0.60 | 66 | 0.009 |
-| `name_token_state` | 0.57 | 95 | 0.006 |
-| `house_street_num` | not yet measured | — | — |
-| `address_token_state_num` | not yet measured | — | — |
-| `glued` | not yet measured | — | — |
-| `name_token_house` | not yet measured | — | — |
+| Strategy | Recall alone | Candidates alone | Adds recall | Adds candidates |
+| --- | ---: | ---: | ---: | ---: |
+| `name_exact` | 0.283 | 4.9 | +0.0001 | +2.5 |
+| `core_state` | 0.468 | 4.8 | 0.0000 | 0.0 |
+| `glued_state` | 0.500 | 5.0 | +0.0007 | +0.1 |
+| `variants_state` | 0.325 | 2.3 | +0.0001 | +0.1 |
+| `name_token_state` | 0.426 | 15.7 | +0.0067 | +10.1 |
+| `name_prefix_state` | 0.375 | 11.9 | +0.0033 | +6.5 |
+| `name_token_city` | 0.518 | 12.7 | +0.0108 | +9.7 |
+| `house_street` | 0.658 | 13.2 | 0.0000 | 0.0 |
+| `house_city` | 0.433 | 4.8 | +0.0004 | +0.6 |
+| `address_token_state` | 0.397 | 9.7 | 0.0000 | 0.0 |
+| `address_token` | 0.204 | 5.0 | +0.0003 | +1.5 |
+| `house_street_num` | 0.669 | 18.6 | +0.0008 | +1.6 |
+| `address_token_state_num` | 0.565 | 16.7 | +0.0044 | +1.9 |
+| `glued` | 0.420 | 4.7 | +0.0002 | +1.8 |
+| `name_token_house` | 0.566 | 11.0 | +0.0022 | +8.9 |
 
-† Invalid as measured — the `STATE_STRATEGIES` bug below suppressed their keys.
-Read as a floor.
-
-- Name keys are 4–10× more efficient than address keys: they are the workhorse.
-- Address keys have the highest *standalone* recall but buy the hard remainder
-  expensively. Justify each by marginal gain, not by its own recall.
-- The wildcard-state probe added ~3 points of recall pre-fix; expect less now
-  that 19 more states parse.
+- `house_street` and `address_token_state` add no new pairs because their
+  `_num` versions build the same keys plus address words that contain digits.
+  `core_state` adds none because `glued_state` finds all its pairs.
+- They stay in the submission for their votes (see the recipe section).
 
 ## France
 
@@ -162,7 +162,8 @@ the code:
 - `glued` is the only forgiving name key needing neither state nor city. It
   catches the two cases `glued_state` misses: both states present but
   disagreeing (Andhra Pradesh vs Telangana), and state missing on the *query*
-  side only. Not submitted, not yet measured.
+  side only. Submitted since 2026-09-26; on train it adds +0.0002 recall to the
+  union, and France cannot be measured.
 
 ## What the data says
 
@@ -209,25 +210,25 @@ Two ranker ideas written down but not built:
 - **Per-business list length.** Strong evidence gets 2–3 candidates, hopeless
   cases 0, ceiling ~20 (true p99 is 8).
 
-## Which numbers are stale
+## Fixes behind the 2026-09-26 re-measurement
 
-The recipe has been re-measured and frozen. The **per-strategy table has not**,
-and it predates these fixes:
+Every table above was measured after these fixes. On the earlier 8-key recipe
+they added 0.4 points of recall (0.900 → 0.904 at top 50):
 
 - **`house_street` and `house_city` sat outside `STATE_STRATEGIES`** and read
   the raw state column, so an unparseable state made the key null and the record
   emitted **no key at all** — removing the highest-recall strategy for exactly
   the records that needed it most. The set now covers `house_street`,
   `house_street_num`, `house_city` and `address_token_state_num`.
-- **19 states missing from the lookup tables** — 6 US, 13 Indian. India losing
-  13 to the US's 6 probably explains the India-vs-US gap.
+- **19 states missing from the lookup tables** — 6 US, 13 Indian. This did
+  not close the India-vs-US gap: with the earlier 8 keys, India stayed at 0.858
+  union recall against 0.964 for the US.
 - **6,406 US rows lost their state** to `fl` → floor and `ne` → northeast.
 - **Apostrophe handling changed 51,908 Source 1 rows.**
 - **Address codes corrupted** (`B106` → `blog`), and **street abbreviations not
   expanded on the generic path**, so France and unknown countries got none.
 
-Every recall in the per-strategy table is therefore a floor, and cap/top-K were
-tuned on distorted group sizes. Fix details in `preprocessing.md`.
+Fix details in `preprocessing.md`.
 
 ## How to measure: `scripts/blocking_experiments.py`
 
@@ -256,21 +257,24 @@ python scripts/blocking_experiments.py --sample 50000 --max-block 50 200 \
 
 ## Still open
 
-- **The four newest keys are unmeasured.** Run leave-one-out before any of them
-  enters the submission.
-- **The per-strategy table needs a re-run** on fixed preprocessing, same 50k
-  sample and seed.
+- **Choose K.** Train the matcher on the top-50 candidates, then score the
+  holdout keeping only ranks under 20, 30, and 50. Keep the K with the best
+  real macro F₀.₅.
+- **Cross-script names:** 0.766 union recall on 7.4% of true pairs. Try a small
+  pass keyed on `name_phonetic_skeleton` + state. Preprocessing already ships
+  that column; no blocking key reads it yet.
 - **Fuzzy pass: TF-IDF cosine vs MinHash-LSH.** `fuzzy_blocking.py` is a stub;
   `scikit-learn==1.5.2` and `datasketch==1.6.5` are pinned.
 - **The submission file is written but not yet from a final recipe.**
   `write_candidate_pairs()` writes every Source 1 row and rejects non-S2/S3
   IDs; `recall_ceiling()` works. Both came from `sathvika/features`.
-- **Is the no-address population worth chasing?** 4.7% of pairs, nothing but a
-  possibly-misspelled name. Measure the "no address" stratum before investing.
+- **No-address targets:** 4.3% of true pairs, 0.814 union recall under every
+  recipe. Only a name-only fuzzy pass (character q-grams) can reach them.
+- **`--show-misses` crashes on Windows** with `UnicodeEncodeError` on an
+  Indic-script name, after every metric is computed and before `--out` is
+  written. Set `PYTHONIOENCODING=utf-8` until the script's stdout is fixed.
 - **"Smaller list" definition** — total pairs is what costs compute, average per
   business is what compares across teams. Report both, optimise total.
-- **A phonetic key.** Preprocessing ships `name_phonetic_skeleton` and pins
-  `indic_transliteration==2.3.82`; no blocking key reads it.
 - **A locality fallback for France.** Nothing extracts one today.
 
 ## Rules carried over

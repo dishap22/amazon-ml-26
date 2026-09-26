@@ -107,9 +107,8 @@ def test_max_block_drops_oversized_blocks_but_keeps_small_ones():
     assert all(join(cap)[1] == [1, 2] for cap in (None, 0, 1, 2))
 
 
-def test_submitted_recipe_stops_at_house_street_and_ranks_matches():
-    assert SUBMITTED_STRATEGIES[-1] == "house_street"
-    assert "address_token" not in SUBMITTED_STRATEGIES
+def test_submitted_recipe_uses_every_strategy_and_ranks_matches():
+    assert set(SUBMITTED_STRATEGIES) == set(STRATEGIES)
     raw_queries = pa.Table.from_pandas(preprocess_records(pd.DataFrame([
         ("S1-1", "Prime Money Inc", "17560 Ellis Road, Tahlequah, OK", "US"),
         ("S1-3", "Cafe Lumiere", "12 Rue Victor Hugo, Lyon", "France"),

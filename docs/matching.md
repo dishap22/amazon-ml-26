@@ -127,6 +127,9 @@ Most important first. Tick an item in the commit that fixes it.
 - [x] Training and tests share `suffix_agreement` and `as_text`.
 - [x] A missing legal suffix is unknown in `name_suffix_agree`, not a disagreement.
 - [x] The booster is stored with XGBoost's own bytes, not a pickled sklearn wrapper.
+- [ ] Retrain on the all-15, top-50 candidates (blocking changed on
+  2026-09-26), then score the holdout keeping only ranks under 20, 30 and 50.
+  Report the real macro F0.5 for each so blocking can fix K.
 - [ ] Rerun the 20k holdout on the 2026-09-26 preprocessing and the latest
   feature code, and replace the table above.
 - [ ] Train on more than the 20k default sample.

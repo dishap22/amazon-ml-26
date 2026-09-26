@@ -187,12 +187,16 @@ STRATEGIES = ("name_exact", "core_state", "glued_state", "variants_state",
               "house_street_num", "address_token_state_num",
               "glued", "name_token_house")
 
-# Frozen after the 50k-entity measurements: strategies after house_street added
-# almost no true pairs and many candidates. Spelled out rather than sliced from
-# STRATEGIES, so a new experimental strategy cannot change what gets submitted.
+# All 15, re-measured on 2026-09-26 (docs/blocking.md). Strategies that add
+# almost no new pairs still add blocking votes, which keep true pairs above
+# the top-K cut. Spelled out rather than taken from STRATEGIES, so a new
+# experimental strategy cannot change what gets submitted.
 SUBMITTED_STRATEGIES = ("name_exact", "core_state", "glued_state",
                         "variants_state", "name_token_state",
-                        "name_prefix_state", "name_token_city", "house_street")
+                        "name_prefix_state", "name_token_city", "house_street",
+                        "house_city", "address_token_state", "address_token",
+                        "house_street_num", "address_token_state_num",
+                        "glued", "name_token_house")
 SUBMITTED_MAX_BLOCK = 50
 SUBMITTED_TOP_K = 50
 
