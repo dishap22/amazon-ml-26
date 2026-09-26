@@ -10,8 +10,8 @@ import pyarrow as pa
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from business_entity_resolution.blocking.candidate_generation import (  # noqa: E402
-    build_target_index, generate_candidates, generate_ranked_candidates, rank_scores,
-    recall_ceiling, write_candidate_pairs,
+    MISSING_ADDRESS_SCORE, build_target_index, generate_candidates,
+    generate_ranked_candidates, rank_scores, recall_ceiling, write_candidate_pairs,
 )
 from business_entity_resolution.blocking.exact_blocking import (  # noqa: E402
     STATE_STRATEGIES, STRATEGIES, SUBMITTED_STRATEGIES, block_keys, coarse_skeleton,
@@ -318,12 +318,27 @@ def test_ranking_compares_skeletons_only_across_scripts():
         ("S2-1", "आदित्य ट्रेडर्स", "", "India"),
         ("S2-2", "Ramu Stores", "", "India"),
     ])
-    scores = rank_scores(queries, targets, [0, 1], [0, 1], [0, 0])
+    # Every address is blank, so each pair also gets the missing-address score.
+    scores = rank_scores(queries, targets, [0, 1], [0, 1], [0, 0]) - MISSING_ADDRESS_SCORE
     # Cross-script: identical skeletons, where name_norm similarity is 0.
     assert scores[0] == 100
     # Same script: Rama and Ramu share a skeleton, but the name score is kept.
     expected = fuzz.token_set_ratio("rama stores", "ramu stores")
     assert expected < 100 and abs(scores[1] - expected) < 1e-3
+
+
+def test_a_missing_address_is_unknown_not_a_mismatch():
+    from rapidfuzz import fuzz
+    queries = table([("S1-1", "Ridge Planet Corp", "12 Oak Street, Dallas, TX", "US")])
+    targets = table([
+        ("S2-1", "Ridge Planet Corp", "", "US"),
+        ("S2-2", "Ridge Planet Corp", "40 Elm Street, Plano, TX", "US"),
+    ])
+    scores = rank_scores(queries, targets, [0, 0], [0, 1], [0, 0])
+    assert scores[0] == 100 + MISSING_ADDRESS_SCORE
+    present = fuzz.token_set_ratio(queries["address_norm"][0].as_py(),
+                                   targets["address_norm"][1].as_py())
+    assert abs(scores[1] - (100 + present)) < 1e-3
 
 
 def test_unknown_strategy_raises():

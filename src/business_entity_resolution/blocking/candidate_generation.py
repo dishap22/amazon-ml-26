@@ -80,6 +80,11 @@ def _union(queries: pa.Table, targets: pa.Table, strategies, max_block: int, tar
     )
 
 
+# Address points for a pair whose address is missing on either side: unknown,
+# not a disagreement. 50 and 60 tied for best at top 20 (docs/blocking.md).
+MISSING_ADDRESS_SCORE = 50.0
+
+
 def rank_scores(queries, targets, query_rows, target_rows, votes, *,
                 target_skeleton: pa.Array | None = None,
                 chunk: int = 1_000_000) -> np.ndarray:
@@ -90,6 +95,11 @@ def rank_scores(queries, targets, query_rows, target_rows, votes, *,
     a pair whose names are in different scripts and both have a skeleton, the
     name part compares coarse phonetic skeletons instead. Same-script pairs
     are scored exactly as before.
+
+    A missing address used to score 0, the same as two addresses that share
+    nothing, so a true match with no address sank below look-alikes that had
+    one. A pair missing an address on either side scores
+    ``MISSING_ADDRESS_SCORE`` for address instead.
     """
     from rapidfuzz import fuzz, process
 
@@ -114,8 +124,12 @@ def rank_scores(queries, targets, query_rows, target_rows, votes, *,
 
         name = np.asarray(process.cpdist(*(side.to_pylist() for side in pick("name_norm")),
                                          scorer=fuzz.token_set_ratio, workers=-1), np.float64)
-        address = np.asarray(process.cpdist(*(side.to_pylist() for side in pick("address_norm")),
+        query_address, target_address = pick("address_norm")
+        address = np.asarray(process.cpdist(query_address.to_pylist(), target_address.to_pylist(),
                                             scorer=fuzz.token_set_ratio, workers=-1), np.float64)
+        missing = pc.or_(pc.equal(pc.utf8_length(query_address), 0),
+                         pc.equal(pc.utf8_length(target_address), 0))
+        address[missing.to_numpy(zero_copy_only=False)] = MISSING_ADDRESS_SCORE
         query_script, target_script = pick("name_script")
         query_skeleton, target_skeleton_rows = pick("skeleton")
         cross = pc.and_(

@@ -67,7 +67,8 @@ recall while dragging in look-alikes loses us points.
                                 │
               5. rank: name + address token_set_ratio
                  + 20 × votes (cross-script names compare
-                 phonetic skeletons); keep top K per entity
+                 phonetic skeletons; a missing address
+                 scores 50); keep top K per entity
                                 │
                                 ├──► candidate_pairs.tsv     (scored)
                                 │
@@ -85,7 +86,9 @@ Candidates are ranked by `rank_scores()` in `candidate_generation.py`:
 `token_set_ratio(name) + token_set_ratio(address) + 20 × votes`. When the two
 names are in different scripts and both have a phonetic skeleton, the name
 part is `fuzz.ratio` of their coarse skeletons instead (`coarse_skeleton()`
-in `exact_blocking.py`). Same-script pairs are scored as before.
+in `exact_blocking.py`). Same-script pairs are scored as before. When either
+side has no address, the address part is `MISSING_ADDRESS_SCORE = 50`
+instead of 0 (see "Missing addresses in the ranking" below).
 
 Measured on 2026-09-26 with the 2026-09-26 preprocessing: 50,000 Source 1
 entities against all 10.3M Source 2/3 records, cap 50, two seeds (2026 / 7):
@@ -93,9 +96,10 @@ entities against all 10.3M Source 2/3 records, cap 50, two seeds (2026 / 7):
 | Setup | Recall | Oracle F₀.₅ | Candidates per entity |
 | --- | ---: | ---: | ---: |
 | union of all 16 | 0.962 / 0.963 | 0.986 / 0.986 | 80.1 / 80.1 |
-| **top 20 (submitted)** | **0.946 / 0.946** | **0.980 / 0.980** | **19.6 / 19.6** |
-| top 30 | 0.951 / 0.951 | 0.982 / 0.981 | 28.8 / 28.8 |
-| top 50 | 0.957 / 0.957 | 0.984 / 0.983 | 45.2 / 45.2 |
+| **top 20 (submitted)** | **0.952 / 0.952** | **0.982 / 0.982** | **19.6 / 19.6** |
+| top 30 | 0.957 / 0.957 | 0.984 / 0.983 | 28.8 / 28.8 |
+| top 50 | 0.960 / 0.960 | 0.985 / 0.985 | 45.2 / 45.2 |
+| top 20 before the missing-address score | 0.946 / 0.946 | 0.980 / 0.980 | 19.6 / 19.6 |
 | 15 keys, name-only ranking, top 50 | 0.943 / 0.943 | 0.977 / 0.976 | 45.1 / 45.1 |
 | earlier 8-key recipe, top 50 (seed 2026) | 0.904 | 0.956 | 37.3 |
 
@@ -135,6 +139,42 @@ What the two cross-script changes add, seed 2026 (seed 7 agrees to 0.1 points):
 
 The first freeze (8 keys, commit `47126d4`, old preprocessing) measured 0.900
 recall, 0.954 oracle F₀.₅ and 36.6 candidates per entity at top 50.
+
+### Missing addresses in the ranking
+
+A Source 2/3 record with no address scored 0 on address similarity, the same
+as two addresses that share nothing. Blocking found 82% of the true pairs
+whose target has no address (4.3% of all true pairs), but the top-20 cut kept
+only 61%: look-alikes that had an address outranked them.
+
+Options measured on 2026-09-26, 16 keys with the skeleton ranking, top 20,
+seeds 2026 / 7:
+
+| Address part when either side has no address | Recall | Oracle F₀.₅ | No-address recall | Has-address recall |
+| --- | ---: | ---: | ---: | ---: |
+| 0 (before) | 0.946 / 0.946 | 0.980 / 0.980 | 0.61 / 0.62 | 0.961 |
+| 30 | 0.951 / 0.950 | 0.981 / 0.981 | 0.73 / 0.73 | 0.961 |
+| 40 | 0.952 / 0.952 | 0.982 / 0.981 | 0.76 / 0.76 | 0.960 |
+| **50 (submitted)** | **0.952 / 0.952** | **0.982 / 0.982** | 0.78 / 0.79 | **0.960** |
+| 60 | 0.953 / 0.953 | 0.982 / 0.982 | 0.80 / 0.80 | 0.960 |
+| the pair's name part again (name counted twice) | 0.951 / 0.951 | 0.981 / 0.981 | 0.82 / 0.82 | 0.957 |
+
+- 50 and 60 tie on oracle F₀.₅. 50 was kept as the smaller change: it
+  leaves cross-script and has-address pairs very slightly better.
+- Counting the name twice rescues the most no-address pairs but overshoots:
+  a no-address record with a merely fair name jumps above candidates with
+  good name and address evidence.
+- Has-address recall is seed 2026 only; the other columns are both seeds.
+
+Proposed and not tested, because 50 was good enough:
+
+- The name part scaled by 0.5 or 0.75 in place of the address.
+- 50 only when the name part is at least about 70, else 0.
+- 50 only when the Source 2/3 side is missing (the Source 1 side almost
+  never is).
+- Votes divided by the number of strategies that could fire for the pair: a
+  record with no address can only collect name votes.
+- Reserved slots: the best 17 by score plus the best 3 no-address candidates.
 
 ## Routing
 
@@ -304,8 +344,12 @@ python scripts/blocking_experiments.py --sample 50000 --max-block 50 200 \
 - **The submission file is written but not yet from a final recipe.**
   `write_candidate_pairs()` writes every Source 1 row and rejects non-S2/S3
   IDs; `recall_ceiling()` works. Both came from `sathvika/features`.
-- **No-address targets:** 4.3% of true pairs, 0.814 union recall under every
-  recipe. Only a name-only fuzzy pass (character q-grams) can reach them.
+- **No-address targets:** 4.3% of true pairs. With the missing-address score,
+  0.78 are kept after the top-20 cut, but blocking finds only 0.824 at all.
+  The misses have very similar names (token_set_ratio ≥ 90 for 68% of them)
+  but no state, so they sit in the country-wide `*` pool where shared name
+  words form blocks far over the cap. A name q-gram pass restricted to
+  no-address targets is being prototyped.
 - **`--show-misses` crashes on Windows** with `UnicodeEncodeError` on an
   Indic-script name, after every metric is computed and before `--out` is
   written. Set `PYTHONIOENCODING=utf-8` until the script's stdout is fixed.
