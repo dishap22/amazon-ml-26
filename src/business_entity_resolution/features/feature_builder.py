@@ -14,9 +14,11 @@ import numpy as np
 import pandas as pd
 
 from .address_features import address_features_from_frames, series_optional, series_text
-from .name_features import suffix_agreement, weighted_jaccard
+from .name_features import scripts_differ, suffix_agreement, weighted_jaccard
 
-FEATURE_COLUMNS: list[str] = [
+# The 13 columns the first matcher was trained on. A matcher file saved
+# before the extra comparisons existed is read back with this list.
+BASELINE_COLUMNS: list[str] = [
     "name_exact",
     "name_core_exact",
     "name_jaccard",
@@ -30,6 +32,17 @@ FEATURE_COLUMNS: list[str] = [
     "addr_city_agree",
     "addr_postal_agree",
     "addr_either_missing",
+]
+
+# Appended, never inserted, so an older column keeps its position.
+FEATURE_COLUMNS: list[str] = [
+    *BASELINE_COLUMNS,
+    "name_token_set",
+    "addr_house_similar",
+    "blocking_votes",
+    "name_phonetic",
+    "addr_token_set",
+    "name_script_differs",
 ]
 
 
@@ -55,7 +68,12 @@ def _aligned(source_lookup, left_ids, right_ids) -> tuple[pd.DataFrame, pd.DataF
     )
 
 
-def build_features(pairs, source_lookup, token_weights: dict[str, float] | None = None) -> pd.DataFrame:
+def build_features(
+    pairs,
+    source_lookup,
+    token_weights: dict[str, float] | None = None,
+    votes: Iterable[int] | None = None,
+) -> pd.DataFrame:
     """Return one row per candidate pair, columns exactly ``FEATURE_COLUMNS``.
 
     Both sides are aligned once. The edit score uses ``rapidfuzz.process.cpdist``.
@@ -63,12 +81,26 @@ def build_features(pairs, source_lookup, token_weights: dict[str, float] | None 
     saved model still lines up. ``token_weights`` comes from
     ``fit_token_weights`` on train names. Without it, ``name_rare_overlap``
     stays missing.
+
+    ``votes`` is how many blocking strategies found each pair, in the same
+    order as ``pairs``. Omit it and ``blocking_votes`` stays missing.
+    ``name_token_set`` tolerates a typo and an extra word. ``name_phonetic``
+    compares consonant skeletons, so a Latin name and an Indic name of the
+    same business can still agree. An empty skeleton is unknown, not a miss.
     """
     from rapidfuzz import fuzz, process
 
     pair_list = list(pairs)
     if not pair_list:
         return pd.DataFrame(columns=FEATURE_COLUMNS).astype("float64")
+    if votes is not None:
+        vote_list = list(votes)
+        if len(vote_list) != len(pair_list):
+            raise ValueError(
+                f"votes has {len(vote_list)} rows but there are {len(pair_list)} pairs"
+            )
+    else:
+        vote_list = None
     left_ids = [source_id for source_id, _ in pair_list]
     right_ids = [candidate_id for _, candidate_id in pair_list]
     left, right = _aligned(source_lookup, left_ids, right_ids)
@@ -86,16 +118,47 @@ def build_features(pairs, source_lookup, token_weights: dict[str, float] | None 
     edits = np.asarray(process.cpdist(
         filled_left, filled_right, scorer=fuzz.ratio, workers=-1,
     ), dtype=np.float64) / 100.0
+    token_sets = np.asarray(process.cpdist(
+        filled_left, filled_right, scorer=fuzz.token_set_ratio, workers=-1,
+    ), dtype=np.float64) / 100.0
+    if "name_phonetic_skeleton" in left.columns and "name_phonetic_skeleton" in right.columns:
+        left_phonetic = series_optional(left["name_phonetic_skeleton"])
+        right_phonetic = series_optional(right["name_phonetic_skeleton"])
+    else:
+        left_phonetic = [None] * len(pair_list)
+        right_phonetic = [None] * len(pair_list)
+    phonetic_scores = np.asarray(process.cpdist(
+        [value or "" for value in left_phonetic],
+        [value or "" for value in right_phonetic],
+        scorer=fuzz.ratio, workers=-1,
+    ), dtype=np.float64) / 100.0
 
     exact, cores, jaccards, suffixes, rares, missing_flags, ratios = (
         [], [], [], [], [], [], [],
     )
+    token_set_values: list[float | None] = []
+    phonetic_values: list[float | None] = []
+    script_values: list[float | None] = []
+    if "name_script" in left.columns and "name_script" in right.columns:
+        left_scripts = series_optional(left["name_script"])
+        right_scripts = series_optional(right["name_script"])
+    else:
+        left_scripts = [None] * len(pair_list)
+        right_scripts = [None] * len(pair_list)
     for index, names_present in enumerate(present.tolist()):
+        left_skeleton = left_phonetic[index]
+        right_skeleton = right_phonetic[index]
+        if left_skeleton and right_skeleton:
+            phonetic_values.append(float(phonetic_scores[index]))
+        else:
+            phonetic_values.append(None)
+        script_values.append(scripts_differ(left_scripts[index], right_scripts[index]))
         if not names_present:
             exact.append(None)
             cores.append(None)
             jaccards.append(None)
             ratios.append(None)
+            token_set_values.append(None)
             suffixes.append(None)
             rares.append(None)
             missing_flags.append(1.0)
@@ -107,6 +170,7 @@ def build_features(pairs, source_lookup, token_weights: dict[str, float] | None 
         cores.append(_exact(left_cores[index], right_cores[index]))
         jaccards.append(None if not union else len(left_tokens & right_tokens) / len(union))
         ratios.append(float(edits[index]))
+        token_set_values.append(float(token_sets[index]))
         suffixes.append(suffix_agreement(left_suffixes[index], right_suffixes[index]))
         rares.append(weighted_jaccard(left_tokens, right_tokens, token_weights))
         missing_flags.append(0.0)
@@ -119,6 +183,13 @@ def build_features(pairs, source_lookup, token_weights: dict[str, float] | None 
         "name_suffix_agree": suffixes,
         "name_rare_overlap": rares,
         "name_either_missing": missing_flags,
+        "name_token_set": token_set_values,
+        "name_phonetic": phonetic_values,
+        "name_script_differs": script_values,
+        "blocking_votes": (
+            [None] * len(pair_list) if vote_list is None
+            else [None if vote is None else float(vote) for vote in vote_list]
+        ),
     })
     return pd.concat(
         [frame, address_features_from_frames(left, right)], axis=1,
@@ -135,6 +206,7 @@ def build_labels(pairs, ground_truth) -> np.ndarray:
 
 
 __all__ = [
+    "BASELINE_COLUMNS",
     "FEATURE_COLUMNS",
     "build_features",
     "build_labels",

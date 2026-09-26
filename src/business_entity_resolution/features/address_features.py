@@ -6,6 +6,8 @@ disagreement is recorded as 0 and is not treated as a rejection.
 
 from __future__ import annotations
 
+import re
+
 import pandas as pd
 
 from business_entity_resolution.preprocessing.normalize_addresses import (
@@ -69,6 +71,51 @@ def _agree(left: str | None, right: str | None) -> float | None:
     return 1.0 if left == right else 0.0
 
 
+def _house_core(value) -> str | None:
+    """Leading digits of a house number, with leading zeros removed."""
+    text = as_text(value)
+    if text is None:
+        return None
+    match = re.match(r"0*(\d+)", text)
+    if match is None or not match.group(1):
+        return None
+    return match.group(1)
+
+
+def house_similarity(left, right) -> float | None:
+    """How close two house numbers are, or None when either is missing.
+
+    ``0123`` and ``123`` score 1, because a leading zero is not a different
+    building. A trailing letter (``123A``) is ignored. A real digit change
+    scores below 1 and above 0, so ``123`` versus ``124`` is not a hard
+    disagreement and not an exact match.
+    """
+    if as_text(left) is None or as_text(right) is None:
+        return None
+    left_core = _house_core(left)
+    right_core = _house_core(right)
+    if left_core is None or right_core is None:
+        return None
+    if left_core == right_core:
+        return 1.0
+    from rapidfuzz import fuzz
+
+    return fuzz.ratio(left_core, right_core) / 100.0
+
+
+def address_token_set(left: str | None, right: str | None) -> float | None:
+    """Address similarity that tolerates a typo or an extra word.
+
+    None when either address is empty. Exact token overlap stays in
+    ``addr_jaccard``; this is the softer score.
+    """
+    if not left or not right:
+        return None
+    from rapidfuzz import fuzz
+
+    return fuzz.token_set_ratio(left, right) / 100.0
+
+
 def address_feature_vector(
     addr_a: str,
     addr_b: str,
@@ -81,6 +128,8 @@ def address_feature_vector(
         return {
             "addr_jaccard": None,
             "addr_house_agree": None,
+            "addr_house_similar": None,
+            "addr_token_set": None,
             "addr_state_agree": None,
             "addr_city_agree": None,
             "addr_postal_agree": None,
@@ -94,6 +143,8 @@ def address_feature_vector(
     return {
         "addr_jaccard": overlap,
         "addr_house_agree": _agree(left.house_number, right.house_number),
+        "addr_house_similar": house_similarity(left.house_number, right.house_number),
+        "addr_token_set": address_token_set(left.address_norm, right.address_norm),
         "addr_state_agree": _agree(left.state, right.state),
         "addr_city_agree": _agree(left.city, right.city),
         "addr_postal_agree": _agree(left.postal_code, right.postal_code),
@@ -130,6 +181,8 @@ def address_features_from_records(left, right) -> dict[str, float | None]:
         return {
             "addr_jaccard": None,
             "addr_house_agree": None,
+            "addr_house_similar": None,
+            "addr_token_set": None,
             "addr_state_agree": None,
             "addr_city_agree": None,
             "addr_postal_agree": None,
@@ -143,6 +196,8 @@ def address_features_from_records(left, right) -> dict[str, float | None]:
     return {
         "addr_jaccard": overlap,
         "addr_house_agree": _agree(_field(left, "house_number"), _field(right, "house_number")),
+        "addr_house_similar": house_similarity(_field(left, "house_number"), _field(right, "house_number")),
+        "addr_token_set": address_token_set(_field(left, "address_norm"), _field(right, "address_norm")),
         "addr_state_agree": _agree(_field(left, "state"), _field(right, "state")),
         "addr_city_agree": _agree(_field(left, "city"), _field(right, "city")),
         "addr_postal_agree": _agree(_field(left, "postal_code"), _field(right, "postal_code")),
@@ -186,9 +241,34 @@ def address_features_from_frames(left: pd.DataFrame, right: pd.DataFrame) -> pd.
             )
         ]
 
+    house_similar = [
+        None if is_missing else house_similarity(left_value, right_value)
+        for is_missing, left_value, right_value in zip(
+            missing.tolist(),
+            series_optional(left["house_number"]),
+            series_optional(right["house_number"]),
+        )
+    ]
+    from rapidfuzz import fuzz, process
+
+    left_text = series_optional(left["address_norm"])
+    right_text = series_optional(right["address_norm"])
+    soft_scores = process.cpdist(
+        [value or "" for value in left_text],
+        [value or "" for value in right_text],
+        scorer=fuzz.token_set_ratio, workers=-1,
+    )
+    token_set = [
+        None if is_missing or not left_value or not right_value else float(score) / 100.0
+        for is_missing, left_value, right_value, score in zip(
+            missing.tolist(), left_text, right_text, soft_scores,
+        )
+    ]
     return pd.DataFrame({
         "addr_jaccard": overlap,
         "addr_house_agree": agree("house_number"),
+        "addr_house_similar": house_similar,
+        "addr_token_set": token_set,
         "addr_state_agree": agree("state"),
         "addr_city_agree": agree("city"),
         "addr_postal_agree": agree("postal_code"),
