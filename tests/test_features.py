@@ -42,6 +42,12 @@ def test_missing_name_is_unknown_not_zero():
     assert levenshtein_ratio("", "Prime") is None
 
 
+def test_missing_suffix_is_unknown():
+    features = name_feature_vector("Prime Money Inc", "Prime Money")
+    assert features["name_core_exact"] == 1.0
+    assert features["name_suffix_agree"] is None
+
+
 def test_suffix_difference_does_not_hide_the_same_core():
     features = name_feature_vector("Prime Money Inc", "Prime Money LLC")
     assert features["name_core_exact"] == 1.0
@@ -111,6 +117,17 @@ def test_france_passes_through_without_a_state_or_postal_guess():
     assert _value(frame, "addr_postal_agree") is None
     assert frame.loc[0, "addr_house_agree"] == 1.0
     assert not math.isnan(frame.loc[0, "addr_jaccard"])
+
+
+def test_record_features_match_the_raw_string_version():
+    lookup = _lookup([
+        ("S1-1", "Prime Money Inc", "17560 Ellis Road, Tahlequah, OK 74464", "US"),
+        ("S2-1", "Prime Money", "17560 Ellis Road, Tahlequah, OK 74464", "US"),
+    ])
+    from_records = build_features([("S1-1", "S2-1")], lookup).iloc[0]
+    from_strings = name_feature_vector("Prime Money Inc", "Prime Money")
+    assert from_records["name_core_exact"] == from_strings["name_core_exact"]
+    assert pd.isna(from_records["name_suffix_agree"]) and from_strings["name_suffix_agree"] is None
 
 
 def test_labels_follow_pair_order_and_candidate_expansion():

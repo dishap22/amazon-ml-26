@@ -13,8 +13,8 @@ from collections.abc import Iterable, Mapping
 import numpy as np
 import pandas as pd
 
-from .address_features import address_features_from_records
-from .name_features import weighted_jaccard
+from .address_features import address_features_from_frames, series_optional, series_text
+from .name_features import suffix_agreement, weighted_jaccard
 
 FEATURE_COLUMNS: list[str] = [
     "name_exact",
@@ -40,80 +40,89 @@ def iter_pairs(candidates: Mapping[str, Iterable[str]]):
             yield source_id, candidate_id
 
 
-def _text(record, name: str) -> str | None:
-    try:
-        value = record[name]
-    except (KeyError, IndexError, TypeError):
-        return None
-    try:
-        if value is pd.NA or (not isinstance(value, (str, bytes, bool)) and pd.isna(value)):
-            return None
-    except TypeError:
-        pass
-    if value is None or isinstance(value, bool):
-        return None
-    text = str(value).strip()
-    return text or None
-
-
 def _exact(left: str | None, right: str | None) -> float | None:
     if left is None or right is None:
         return None
     return 1.0 if left == right else 0.0
 
 
-def _lookup(source_lookup, entity_id):
-    try:
-        return source_lookup.loc[entity_id] if isinstance(source_lookup, pd.DataFrame) else source_lookup[entity_id]
-    except KeyError as error:
-        raise KeyError(f"no preprocessed record for {entity_id}") from error
-
-
-def _name_features(left, right, token_weights) -> dict[str, float | None]:
-    from rapidfuzz import fuzz
-
-    left_norm = _text(left, "name_norm")
-    right_norm = _text(right, "name_norm")
-    missing = left_norm is None or right_norm is None
-    if missing:
-        jaccard = edit = suffix = rare = None
-        core = None
-    else:
-        left_tokens = set(left_norm.split())
-        right_tokens = set(right_norm.split())
-        jaccard = len(left_tokens & right_tokens) / len(left_tokens | right_tokens)
-        edit = fuzz.ratio(left_norm, right_norm) / 100.0
-        suffix = 1.0 if (_text(left, "legal_suffix") or "") == (_text(right, "legal_suffix") or "") else 0.0
-        rare = weighted_jaccard(left_tokens, right_tokens, token_weights)
-        core = _exact(_text(left, "name_core"), _text(right, "name_core"))
-    return {
-        "name_exact": _exact(left_norm, right_norm),
-        "name_core_exact": core,
-        "name_jaccard": jaccard,
-        "name_levenshtein": edit,
-        "name_suffix_agree": suffix,
-        "name_rare_overlap": rare,
-        "name_either_missing": 1.0 if missing else 0.0,
-    }
+def _aligned(source_lookup, left_ids, right_ids) -> tuple[pd.DataFrame, pd.DataFrame]:
+    if not isinstance(source_lookup, pd.DataFrame):
+        source_lookup = pd.DataFrame.from_dict(source_lookup, orient="index")
+    return (
+        source_lookup.loc[list(left_ids)].reset_index(drop=True),
+        source_lookup.loc[list(right_ids)].reset_index(drop=True),
+    )
 
 
 def build_features(pairs, source_lookup, token_weights: dict[str, float] | None = None) -> pd.DataFrame:
     """Return one row per candidate pair, columns exactly ``FEATURE_COLUMNS``.
 
-    ``pairs`` is an iterable of ``(source1_entity_id, candidate_entity_id)``.
-    ``source_lookup`` is a dict or a DataFrame indexed by ``entity_id``.
-    ``token_weights`` comes from ``fit_token_weights`` on train names. Without
-    it, ``name_rare_overlap`` stays missing.
+    Both sides are aligned once. The edit score uses ``rapidfuzz.process.cpdist``.
+    ``name_levenshtein`` is that Indel ratio, kept under its existing name so a
+    saved model still lines up. ``token_weights`` comes from
+    ``fit_token_weights`` on train names. Without it, ``name_rare_overlap``
+    stays missing.
     """
-    rows = []
-    for source_id, candidate_id in pairs:
-        left = _lookup(source_lookup, source_id)
-        right = _lookup(source_lookup, candidate_id)
-        row = _name_features(left, right, token_weights)
-        row.update(address_features_from_records(left, right))
-        rows.append(row)
-    frame = pd.DataFrame(rows, columns=FEATURE_COLUMNS)
-    return frame.astype("float64")
+    from rapidfuzz import fuzz, process
+
+    pair_list = list(pairs)
+    if not pair_list:
+        return pd.DataFrame(columns=FEATURE_COLUMNS).astype("float64")
+    left_ids = [source_id for source_id, _ in pair_list]
+    right_ids = [candidate_id for _, candidate_id in pair_list]
+    left, right = _aligned(source_lookup, left_ids, right_ids)
+    left_names = series_text(left["name_norm"])
+    right_names = series_text(right["name_norm"])
+    left_cores = series_optional(left["name_core"])
+    right_cores = series_optional(right["name_core"])
+    left_suffixes = series_optional(left["legal_suffix"])
+    right_suffixes = series_optional(right["legal_suffix"])
+    left_name_list = series_optional(left["name_norm"])
+    right_name_list = series_optional(right["name_norm"])
+    present = left_names.notna() & right_names.notna()
+    filled_left = left_names.fillna("").tolist()
+    filled_right = right_names.fillna("").tolist()
+    edits = np.asarray(process.cpdist(
+        filled_left, filled_right, scorer=fuzz.ratio, workers=-1,
+    ), dtype=np.float64) / 100.0
+
+    exact, cores, jaccards, suffixes, rares, missing_flags, ratios = (
+        [], [], [], [], [], [], [],
+    )
+    for index, names_present in enumerate(present.tolist()):
+        if not names_present:
+            exact.append(None)
+            cores.append(None)
+            jaccards.append(None)
+            ratios.append(None)
+            suffixes.append(None)
+            rares.append(None)
+            missing_flags.append(1.0)
+            continue
+        left_tokens = set(left_name_list[index].split())
+        right_tokens = set(right_name_list[index].split())
+        union = left_tokens | right_tokens
+        exact.append(_exact(left_name_list[index], right_name_list[index]))
+        cores.append(_exact(left_cores[index], right_cores[index]))
+        jaccards.append(None if not union else len(left_tokens & right_tokens) / len(union))
+        ratios.append(float(edits[index]))
+        suffixes.append(suffix_agreement(left_suffixes[index], right_suffixes[index]))
+        rares.append(weighted_jaccard(left_tokens, right_tokens, token_weights))
+        missing_flags.append(0.0)
+
+    frame = pd.DataFrame({
+        "name_exact": exact,
+        "name_core_exact": cores,
+        "name_jaccard": jaccards,
+        "name_levenshtein": ratios,
+        "name_suffix_agree": suffixes,
+        "name_rare_overlap": rares,
+        "name_either_missing": missing_flags,
+    })
+    return pd.concat(
+        [frame, address_features_from_frames(left, right)], axis=1,
+    )[FEATURE_COLUMNS].astype("float64")
 
 
 def build_labels(pairs, ground_truth) -> np.ndarray:

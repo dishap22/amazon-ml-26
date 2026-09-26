@@ -144,6 +144,6 @@ def fit_from_chunks(paths, config: dict | None = None) -> Matcher:
         matrix,
         num_boost_round=rounds,
     )
-    matcher = Matcher(model=booster)
+    matcher = Matcher(model=booster, token_weights=settings.pop("token_weights", None))
     matcher.seed = seed
     return matcher

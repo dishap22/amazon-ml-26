@@ -2,9 +2,10 @@
 
 Status: **pairwise features and a first matcher are on `sathvika/features`.**
 The matcher saves its token weights and reports an honest holdout score. That
-work starts from the frozen blocking recipe on
-`blocking`. Preprocessing is on `main`. Nothing can write a test submission
-yet. The open items from the features review are listed under Stage 4.
+work starts from the frozen blocking recipe on `blocking`. Preprocessing is
+on `main`. `scripts/predict.py` can write both submission files from a saved
+matcher. The full Source 1 fit has not been run. Open review items are under
+Stage 4.
 
 The scored output is `matching_results.tsv`. The metric is macro F0.5 over
 every Source 1 entity, including singletons. A false merge hurts about twice
@@ -262,16 +263,14 @@ Most important first. Tick an item in the commit that fixes it.
 - [x] Save the token weights with the matcher.
 - [x] Report the holdout score at thresholds the scored entities did not
   choose.
-- [ ] Write `scripts/predict.py`, `run_pipeline`, and `write_matching_results`.
-  The matching writer needs `newline="
-"`, like the candidate writer.
-- [ ] Check in both writers that every key is a Source 1 ID of the split and
-  every listed ID is a Source 2/3 ID.
-- [ ] Build the target blocking keys once instead of once per chunk. Today each
-  chunk re-keys all 10.3M Source 2/3 records.
-- [ ] Compute features column-wise instead of a Python loop with two lookups
-  per pair. At about 4 minutes per 20k chunk, full train is 6+ hours.
-- [ ] Vectorise the threshold search (95 Python passes over every holdout pair).
+- [x] `scripts/predict.py`, `run_pipeline`, and `write_matching_results` write
+  both TSVs with LF line endings. Predicted matches come from the candidates.
+- [x] Both writers reject an id that is not Source 1 on the key or Source 2/3
+  in the list. The candidate writer also writes every required Source 1 row.
+- [x] Build the target blocking keys once. Query chunks join against that index.
+- [x] Features align both sides once and score edits with `cpdist`. Address
+  columns are computed from whole columns, not two DataFrame lookups per pair.
+- [x] The threshold search groups pairs by entity once, then scores the grid.
 - [ ] Train on more than the 20k default sample once the above is fast.
 - [ ] France: mask state, city, and postal code on some training pairs, and
   decide where the IDF weights are fit. Fitting them on the scored split's own
@@ -280,14 +279,10 @@ Most important first. Tick an item in the commit that fixes it.
   DBA variants, fuzzy house number, and candidate context (rank, blocking
   votes, similarity to the entity's other strong candidates).
 - [ ] Drop `name_either_missing`. Names are never empty, so it has zero importance.
-- [ ] Keep one feature implementation. `name_feature_vector` and
-  `address_feature_vector` are tested; `_name_features` and
-  `address_features_from_records` are trained on. `_text` and `_field` are
-  duplicates.
+- [x] Training and tests share `suffix_agreement` and `as_text`.
 - [ ] Rename `name_levenshtein`. It is `fuzz.ratio` (Indel), not Levenshtein.
-- [ ] Decide how `name_suffix_agree` scores one side without a suffix. Today
-  it counts as a disagreement.
-- [ ] Save the booster with XGBoost's `save_model` instead of pickle.
+- [x] A missing legal suffix is unknown in `name_suffix_agree`, not a disagreement.
+- [x] The booster is stored with XGBoost's own bytes, not a pickled sklearn wrapper.
 - [ ] Measure the rule that one Source 2/3 record matches only one Source 1
   entity. It changed nothing on 20k entities; it needs all of Source 1
   blocked at once.

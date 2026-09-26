@@ -6,9 +6,35 @@ disagreement is recorded as 0 and is not treated as a rejection.
 
 from __future__ import annotations
 
+import pandas as pd
+
 from business_entity_resolution.preprocessing.normalize_addresses import (
     normalize_address_parts,
 )
+
+
+def as_text(value) -> str | None:
+    """Empty, null, or non-text values are missing."""
+    try:
+        if value is pd.NA or (not isinstance(value, (str, bytes, bool)) and pd.isna(value)):
+            return None
+    except TypeError:
+        return None
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def series_text(values: pd.Series) -> pd.Series:
+    """Vectorised `as_text` that keeps missing values as pandas NA."""
+    text = values.astype("string").str.strip()
+    return text.mask(text.eq("") | text.isna())
+
+
+def series_optional(values: pd.Series) -> list[str | None]:
+    """`series_text` as a Python list, with NA turned into None."""
+    return [None if pd.isna(value) else value for value in series_text(values).tolist()]
 
 
 def token_overlap(addr_a: str, addr_b: str, country: str | None = None) -> float | None:
@@ -77,19 +103,9 @@ def address_feature_vector(
 
 def _field(record, name: str) -> str | None:
     try:
-        value = record[name]
+        return as_text(record[name])
     except (KeyError, IndexError, TypeError):
         return None
-    try:
-        import pandas as pd
-        if value is pd.NA or (not isinstance(value, (str, bytes, bool)) and pd.isna(value)):
-            return None
-    except TypeError:
-        pass
-    if value is None or isinstance(value, bool):
-        return None
-    text = str(value).strip()
-    return text or None
 
 
 def _is_missing_address(record) -> bool:
@@ -97,12 +113,12 @@ def _is_missing_address(record) -> bool:
         value = record["address_missing"]
     except (KeyError, IndexError, TypeError):
         value = True
-    try:
-        import pandas as pd
-        if value is pd.NA or (not isinstance(value, (str, bytes, bool)) and pd.isna(value)):
+    if as_text(value) is None and not isinstance(value, (bool, int)):
+        try:
+            if pd.isna(value):
+                return True
+        except TypeError:
             return True
-    except TypeError:
-        return True
     return bool(value) or _field(record, "address_norm") is None
 
 
@@ -132,3 +148,49 @@ def address_features_from_records(left, right) -> dict[str, float | None]:
         "addr_postal_agree": _agree(_field(left, "postal_code"), _field(right, "postal_code")),
         "addr_either_missing": 0.0,
     }
+
+
+def address_features_from_frames(left: pd.DataFrame, right: pd.DataFrame) -> pd.DataFrame:
+    """Column-wise address features aligned with the address ``FEATURE_COLUMNS``."""
+    left_norm = series_text(left["address_norm"])
+    right_norm = series_text(right["address_norm"])
+    missing = (
+        left["address_missing"].fillna(True).astype(bool)
+        | right["address_missing"].fillna(True).astype(bool)
+        | left_norm.isna()
+        | right_norm.isna()
+    )
+    overlap = []
+    for left_text, right_text, is_missing in zip(
+        series_optional(left["address_norm"]),
+        series_optional(right["address_norm"]),
+        missing.tolist(),
+    ):
+        if is_missing or not left_text or not right_text:
+            overlap.append(None)
+            continue
+        left_tokens = set(left_text.split())
+        right_tokens = set(right_text.split())
+        if not left_tokens or not right_tokens:
+            overlap.append(None)
+        else:
+            overlap.append(len(left_tokens & right_tokens) / len(left_tokens | right_tokens))
+
+    def agree(column: str) -> list[float | None]:
+        left_values = series_optional(left[column])
+        right_values = series_optional(right[column])
+        return [
+            None if is_missing else _agree(left_value, right_value)
+            for is_missing, left_value, right_value in zip(
+                missing.tolist(), left_values, right_values,
+            )
+        ]
+
+    return pd.DataFrame({
+        "addr_jaccard": overlap,
+        "addr_house_agree": agree("house_number"),
+        "addr_state_agree": agree("state"),
+        "addr_city_agree": agree("city"),
+        "addr_postal_agree": agree("postal_code"),
+        "addr_either_missing": missing.astype(float),
+    })

@@ -23,7 +23,7 @@ import pyarrow.parquet as pq
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from business_entity_resolution.blocking.candidate_generation import (  # noqa: E402
-    generate_candidates,
+    build_target_index, generate_candidates,
 )
 from business_entity_resolution.evaluation.evaluate import (  # noqa: E402
     error_breakdown, format_report, macro_fbeta, macro_fbeta_by_group,
@@ -91,23 +91,21 @@ def truth_for(truth_table: pa.Table, entity_ids: list[str]) -> dict[str, set[str
     return found
 
 
-def lookup_for(queries: pa.Table, source2: pa.Table, source3: pa.Table, candidates: dict[str, list[str]]) -> pd.DataFrame:
-    needed = pa.array(sorted({candidate_id for ids in candidates.values() for candidate_id in ids}))
-    kept = [
-        table.filter(pc.is_in(table["entity_id"], needed)).select(FEATURE_FIELDS)
-        for table in (source2, source3)
-    ]
-    frame = pa.concat_tables([queries.select(FEATURE_FIELDS), *kept]).to_pandas()
-    return frame.drop_duplicates("entity_id").set_index("entity_id")
+def lookup_for(queries: pa.Table, targets: pa.Table, candidates: dict[str, list[str]]) -> pd.DataFrame:
+    needed_ids = sorted({candidate_id for ids in candidates.values() for candidate_id in ids})
+    parts = [queries.select(FEATURE_FIELDS)]
+    if needed_ids:
+        parts.append(targets.filter(pc.is_in(targets["entity_id"], pa.array(needed_ids))).select(FEATURE_FIELDS))
+    return pa.concat_tables(parts).to_pandas().drop_duplicates("entity_id").set_index("entity_id")
 
 
-def write_chunk(path, queries, source2, source3, truth_table, weights, val_ids) -> dict[str, set[str]]:
+def write_chunk(path, queries, truth_table, weights, val_ids, target_index) -> dict[str, set[str]]:
     entity_ids = queries["entity_id"].to_pylist()
     ground_truth = truth_for(truth_table, entity_ids)
-    candidates = generate_candidates(queries, source2, source3)
+    candidates = generate_candidates(queries, None, None, target_index=target_index)
     pairs = list(iter_pairs(candidates))
     if pairs:
-        features = build_features(pairs, lookup_for(queries, source2, source3, candidates), weights)
+        features = build_features(pairs, lookup_for(queries, target_index.table, candidates), weights)
         features[FEATURE_COLUMNS] = features[FEATURE_COLUMNS].astype("float32")
         features["source1_entity_id"] = [source_id for source_id, _ in pairs]
         features["candidate_entity_id"] = [candidate_id for _, candidate_id in pairs]
@@ -133,6 +131,9 @@ def main() -> int:
     ]
     weights = fit_token_weights(names)
     print(f"split {len(train_ids)} train / {len(val_ids)} val entities, {len(weights)} token weights", flush=True)
+    print("indexing targets", flush=True)
+    target_index = build_target_index(source2, source3)
+    del source2, source3
 
     if args.chunk_dir.exists():
         for old in args.chunk_dir.glob("part-*.parquet"):
@@ -144,14 +145,18 @@ def main() -> int:
         queries = source1.slice(start, args.chunk_size)
         path = args.chunk_dir / f"part-{start:07d}.parquet"
         print(f"chunk {start}:{start + len(queries)}", flush=True)
-        val_truth.update(write_chunk(path, queries, source2, source3, truth_table, weights, val_ids))
+        val_truth.update(write_chunk(
+            path, queries, truth_table, weights, val_ids, target_index,
+        ))
         if path.exists():
             paths.append(path)
     print(f"{len(paths)} feature chunks", flush=True)
 
     print("fitting", flush=True)
-    matcher = fit_from_chunks(paths, {"n_estimators": args.n_estimators, "seed": args.seed})
-    matcher.token_weights = weights
+    matcher = fit_from_chunks(
+        paths,
+        {"n_estimators": args.n_estimators, "seed": args.seed, "token_weights": weights},
+    )
     groups: list[str] = []
     candidate_ids: list[str] = []
     probability_parts = []

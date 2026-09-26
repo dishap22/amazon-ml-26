@@ -72,20 +72,36 @@ class Matcher:
         """Binary match decisions at `self.threshold`."""
         return (self.predict_proba(features) >= self.threshold).astype(np.int8)
 
+    def _booster(self):
+        import xgboost as xgb
+
+        if isinstance(self.model, xgb.Booster):
+            return self.model
+        if hasattr(self.model, "get_booster"):
+            return self.model.get_booster()
+        return None
+
     def save(self, path) -> None:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(path.suffix + ".tmp")
+        payload = {
+            "threshold": self.threshold,
+            "token_weights": self.token_weights,
+        }
+        booster = self._booster()
+        if booster is not None:
+            payload["booster"] = bytes(booster.save_raw(raw_format="ubj"))
+        else:
+            payload["model"] = self.model
         with temporary.open("wb") as handle:
-            pickle.dump({
-                "model": self.model,
-                "threshold": self.threshold,
-                "token_weights": self.token_weights,
-            }, handle)
+            pickle.dump(payload, handle)
         temporary.replace(path)
 
     @classmethod
     def load(cls, path) -> "Matcher":
+        import xgboost as xgb
+
         with Path(path).open("rb") as handle:
             payload = pickle.load(handle)
         if "token_weights" not in payload:
@@ -93,8 +109,13 @@ class Matcher:
                 f"{path} was saved without token weights, so name_rare_overlap "
                 "cannot be rebuilt at prediction time. Retrain with scripts/train.py."
             )
+        if payload.get("booster") is not None:
+            model = xgb.Booster()
+            model.load_model(bytearray(payload["booster"]))
+        else:
+            model = payload.get("model")
         return cls(
-            model=payload["model"],
+            model=model,
             threshold=float(payload["threshold"]),
             token_weights=payload["token_weights"],
         )
@@ -125,13 +146,18 @@ def tune_threshold(
         raise ValueError("ground_truth is empty")
     if grid is None:
         grid = np.round(np.linspace(0.05, 0.99, 95), 4)
+    grouped: dict[str, list[tuple[float, str]]] = defaultdict(list)
+    for probability, group, candidate in zip(probabilities, groups, candidates):
+        grouped[group].append((float(probability), str(candidate)))
     best_threshold = float(grid[0])
     best_score = -1.0
     for threshold in grid:
-        score = macro_fbeta(
-            decisions_at_threshold(probabilities, groups, candidates, float(threshold)),
-            ground_truth,
-        )
+        predicted = {
+            entity_id: {candidate for probability, candidate in rows if probability >= threshold}
+            for entity_id, rows in grouped.items()
+        }
+        predicted = {entity_id: chosen for entity_id, chosen in predicted.items() if chosen}
+        score = macro_fbeta(predicted, ground_truth)
         if score > best_score or (score == best_score and float(threshold) > best_threshold):
             best_score = score
             best_threshold = float(threshold)

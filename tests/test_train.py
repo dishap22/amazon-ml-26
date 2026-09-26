@@ -111,6 +111,21 @@ def test_loading_a_matcher_without_token_weights_fails():
     raise AssertionError("an old matcher file without token weights must not load")
 
 
+def test_matching_file_uses_lf_and_keeps_singletons():
+    from business_entity_resolution.pipeline import write_matching_results
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "matching_results.tsv"
+        write_matching_results({"S1-1": ["S2-1", "S2-1"]}, ["S1-1", "S1-2"], path)
+        text = path.read_text(encoding="utf-8")
+    assert text == (
+        "source1_entity_id\tmatched_entity_ids\n"
+        "S1-1\tS2-1\n"
+        "S1-2\t\n"
+    )
+    assert "\r" not in text
+
+
 def test_chunked_fit_reads_training_rows_only():
     rows = []
     for index in range(30):

@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 # Arrow-backed strings: one compact buffer per column instead of a Python
@@ -73,16 +74,97 @@ def load_ground_truth(path, cache_dir=None) -> dict[str, set[str]]:
             for s1, m in zip(gt["source1_entity_id"], gt["matched_entity_ids"])}
 
 
-def run_pipeline(data_dir, output_dir, split: str = "test", matcher=None):
-    """Run the full pipeline and write both output TSVs.
+def run_pipeline(
+    data_dir,
+    output_dir,
+    split: str = "test",
+    matcher=None,
+    *,
+    model_path=None,
+    cache_dir=None,
+    chunk_size: int = 20_000,
+):
+    """Run blocking, features, and the saved matcher; write both output TSVs.
 
-    Writes matching_results.tsv (scored) and candidate_pairs.tsv (the exact
-    candidate set fed to the model). Every Source 1 entity gets exactly one
-    row in both files, empty list included.
+    Uses the preprocessed parquet cache for ``split``. Every Source 1 entity
+    gets exactly one row in both files, empty list included. Predicted matches
+    are a subset of the candidates.
     """
-    raise NotImplementedError
+    from business_entity_resolution.blocking.candidate_generation import (
+        build_target_index,
+        generate_candidates,
+        write_candidate_pairs,
+    )
+    from business_entity_resolution.features import FEATURE_COLUMNS, build_features, iter_pairs
+    from business_entity_resolution.models.matcher import Matcher, decisions_at_threshold
+
+    if matcher is None:
+        if model_path is None:
+            raise ValueError("run_pipeline needs a matcher or model_path")
+        matcher = Matcher.load(model_path)
+    if matcher.token_weights is None:
+        raise ValueError("matcher is missing token_weights; retrain with scripts/train.py")
+
+    cache_dir = Path(cache_dir) if cache_dir else Path(data_dir).parent / "cache" / split
+    columns = [
+        "entity_id", "country", "name_norm", "name_core", "name_glued", "name_variants",
+        "legal_suffix", "address_norm", "house_number", "city", "state", "postal_code",
+        "address_missing",
+    ]
+    source1 = pq.read_table(cache_dir / "preprocessed_source1.parquet", columns=columns)
+    source2 = pq.read_table(cache_dir / "preprocessed_source2.parquet", columns=columns)
+    source3 = pq.read_table(cache_dir / "preprocessed_source3.parquet", columns=columns)
+    target_index = build_target_index(source2, source3)
+    del source2, source3
+
+    source1_ids = source1["entity_id"].to_pylist()
+    candidates: dict[str, list[str]] = {}
+    predicted: dict[str, set[str]] = {}
+    feature_fields = [
+        "entity_id", "country", "name_norm", "name_core", "legal_suffix",
+        "address_norm", "house_number", "city", "state", "postal_code", "address_missing",
+    ]
+    for start in range(0, len(source1), chunk_size):
+        queries = source1.slice(start, chunk_size)
+        found = generate_candidates(queries, None, None, target_index=target_index)
+        candidates.update(found)
+        pairs = list(iter_pairs(found))
+        if not pairs:
+            continue
+        needed = pa.array(sorted({candidate_id for _, candidate_id in pairs}))
+        lookup = pa.concat_tables([
+            queries.select(feature_fields),
+            target_index.table.filter(pc.is_in(target_index.table["entity_id"], needed)).select(feature_fields),
+        ]).to_pandas().drop_duplicates("entity_id").set_index("entity_id")
+        features = build_features(pairs, lookup, matcher.token_weights)
+        predicted.update(decisions_at_threshold(
+            matcher.predict_proba(features[FEATURE_COLUMNS]),
+            [source_id for source_id, _ in pairs],
+            [candidate_id for _, candidate_id in pairs],
+            matcher.threshold,
+        ))
+
+    output_dir = Path(output_dir)
+    write_candidate_pairs(candidates, output_dir / "candidate_pairs.tsv", source1_ids=source1_ids)
+    write_matching_results(predicted, source1_ids, output_dir / "matching_results.tsv")
+    return predicted, candidates
 
 
 def write_matching_results(matches, source1_ids, path) -> None:
-    """Write matching_results.tsv, one row per Source 1 entity."""
-    raise NotImplementedError
+    """Write matching_results.tsv, one row per Source 1 entity.
+
+    Line endings are LF. Every Source 1 id is written, with an empty match
+    list when the model predicts a singleton.
+    """
+    from business_entity_resolution.blocking.candidate_generation import check_id_list
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    with temporary.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write("source1_entity_id\tmatched_entity_ids\n")
+        for source_id in source1_ids:
+            chosen = list(dict.fromkeys(matches.get(source_id, ())))
+            check_id_list(source_id, chosen)
+            handle.write(f"{source_id}\t{','.join(chosen)}\n")
+    os.replace(temporary, path)

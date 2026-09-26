@@ -95,6 +95,13 @@ def weighted_jaccard(left: set[str], right: set[str], weights: dict[str, float] 
     return sum(weight(token) for token in left & right) / total
 
 
+def suffix_agreement(left: str | None, right: str | None) -> float | None:
+    """1 or 0 when both suffixes are present. A missing suffix is unknown."""
+    if not left or not right:
+        return None
+    return 1.0 if left == right else 0.0
+
+
 def _exact(left: str | None, right: str | None) -> float | None:
     if left is None or right is None:
         return None
@@ -122,9 +129,7 @@ def name_feature_vector(
         suffix = None
         rare = None
     else:
-        left_suffix = left.legal_suffix or ""
-        right_suffix = right.legal_suffix or ""
-        suffix = 1.0 if left_suffix == right_suffix else 0.0
+        suffix = suffix_agreement(left.legal_suffix, right.legal_suffix)
         rare = weighted_jaccard(set(left_norm.split()), set(right_norm.split()), token_weights)
     return {
         "name_exact": _exact(left_norm, right_norm),

@@ -9,7 +9,7 @@ import pyarrow as pa
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from business_entity_resolution.blocking.candidate_generation import (  # noqa: E402
-    generate_candidates, recall_ceiling, write_candidate_pairs,
+    build_target_index, generate_candidates, recall_ceiling, write_candidate_pairs,
 )
 from business_entity_resolution.blocking.exact_blocking import (  # noqa: E402
     STRATEGIES, SUBMITTED_STRATEGIES, block_keys, join_blocks,
@@ -91,13 +91,37 @@ def test_submitted_recipe_stops_at_house_street_and_ranks_matches():
     assert found["S1-3"] == ["S2-2"]
 
 
+def test_target_index_matches_rebuilt_keys():
+    source2 = TARGETS.slice(0, 2)
+    source3 = TARGETS.slice(2, 2)
+    direct = generate_candidates(QUERIES, source2, source3, top_k=5)
+    indexed = generate_candidates(
+        QUERIES, source2, source3, top_k=5,
+        target_index=build_target_index(source2, source3),
+    )
+    assert indexed == direct
+
+
+def test_candidate_file_rejects_a_non_source_id():
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "candidate_pairs.tsv"
+        try:
+            write_candidate_pairs({"S1-1": ["S4-1"]}, path)
+        except ValueError as error:
+            assert "S4-1" in str(error)
+        else:
+            raise AssertionError("a non Source 2/3 id should be rejected")
+
+
 def test_candidate_file_keeps_every_source1_row_and_rank_order(tmp_path=None):
     from pathlib import Path
     import tempfile
-    pairs = {"S1-1": ["S3-2", "S2-1", "S2-1"], "S1-2": []}
+    pairs = {"S1-1": ["S3-2", "S2-1", "S2-1"]}
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "candidate_pairs.tsv"
-        write_candidate_pairs(pairs, path)
+        write_candidate_pairs(pairs, path, source1_ids=["S1-1", "S1-2"])
         text = path.read_text(encoding="utf-8")
     assert text == (
         "source1_entity_id\tcandidate_entity_ids\n"
