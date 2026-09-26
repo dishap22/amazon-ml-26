@@ -229,7 +229,10 @@ SUBMITTED_STRATEGIES = ("name_exact", "core_state", "glued_state",
                         "house_street_num", "address_token_state_num",
                         "glued", "name_token_house", "phonetic_state")
 SUBMITTED_MAX_BLOCK = 50
-SUBMITTED_TOP_K = 50
+# Locked on 2026-09-26: with the skeleton ranking, the matcher's holdout
+# macro F0.5 was 0.924 at top 20 against 0.925 at top 50 (docs/matching.md),
+# at 19.6 against 45.3 candidates per entity.
+SUBMITTED_TOP_K = 20
 
 
 def join_blocks(query_rows: np.ndarray, query_keys: pa.Array,

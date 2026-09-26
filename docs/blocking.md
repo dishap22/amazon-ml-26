@@ -77,7 +77,7 @@ recall while dragging in look-alikes loses us points.
 ## The recipe: what is built, and what is submitted
 
 **`STRATEGIES` holds 16 keys, and `SUBMITTED_STRATEGIES` names all 16.**
-`SUBMITTED_MAX_BLOCK = 50`, `SUBMITTED_TOP_K = 50`. These are the defaults of
+`SUBMITTED_MAX_BLOCK = 50`, `SUBMITTED_TOP_K = 20`. These are the defaults of
 `generate_candidates()`, spelled out rather than taken from `STRATEGIES`, so a
 new experimental key cannot change the submission.
 
@@ -93,17 +93,20 @@ entities against all 10.3M Source 2/3 records, cap 50, two seeds (2026 / 7):
 | Setup | Recall | Oracle F₀.₅ | Candidates per entity |
 | --- | ---: | ---: | ---: |
 | union of all 16 | 0.962 / 0.963 | 0.986 / 0.986 | 80.1 / 80.1 |
-| **top 20** | **0.946 / 0.946** | **0.980 / 0.980** | **19.6 / 19.6** |
+| **top 20 (submitted)** | **0.946 / 0.946** | **0.980 / 0.980** | **19.6 / 19.6** |
 | top 30 | 0.951 / 0.951 | 0.982 / 0.981 | 28.8 / 28.8 |
-| top 50 (submitted for now) | 0.957 / 0.957 | 0.984 / 0.983 | 45.2 / 45.2 |
+| top 50 | 0.957 / 0.957 | 0.984 / 0.983 | 45.2 / 45.2 |
 | 15 keys, name-only ranking, top 50 | 0.943 / 0.943 | 0.977 / 0.976 | 45.1 / 45.1 |
 | earlier 8-key recipe, top 50 (seed 2026) | 0.904 | 0.956 | 37.3 |
 
 - The two seeds agree to 0.1 points.
 - Union recall by country: India 0.936, US 0.980 (seed 2026).
-- **Top 20 now beats the previous top 50** at less than half the list. K stays
-  at 50 only until the matcher is trained on these candidates and scored at
-  K = 20, 30, and 50. Pick K by real holdout macro F₀.₅.
+- **K is locked at 20.** Top 20 beats the previous top 50 at less than half
+  the list. The trained matcher scored 0.924 holdout macro F₀.₅ at top 20,
+  0.924 at top 30 and 0.925 at top 50 on these candidates (details in
+  `matching.md`). The 0.0008 gap is within holdout noise, and the organisers
+  rank a shorter candidate file higher when scores are close. That is about
+  43M candidate pairs on full train instead of about 100M.
 
 What the two cross-script changes add, seed 2026 (seed 7 agrees to 0.1 points):
 
@@ -288,9 +291,6 @@ python scripts/blocking_experiments.py --sample 50000 --max-block 50 200 \
 
 ## Still open
 
-- **Choose K.** Train the matcher on the top-50 candidates, then score the
-  holdout keeping only ranks under 20, 30, and 50. Keep the K with the best
-  real macro F₀.₅.
 - **Cross-script names:** 0.812 union recall and 0.77 after the top-20 cut, on
   7.4% of true pairs. Only 22% of the still-missed pairs have identical coarse
   skeletons, but 94% have a skeleton on both sides, so a fuzzy match on

@@ -26,6 +26,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from business_entity_resolution.blocking.candidate_generation import (  # noqa: E402
     build_target_index, generate_ranked_candidates,
 )
+from business_entity_resolution.blocking.exact_blocking import (  # noqa: E402
+    SUBMITTED_TOP_K,
+)
 from business_entity_resolution.evaluation.evaluate import (  # noqa: E402
     candidate_report, error_breakdown, format_report, macro_fbeta, macro_fbeta_by_group,
 )
@@ -106,10 +109,12 @@ def lookup_for(queries: pa.Table, targets: pa.Table, candidates: dict[str, list[
     return pa.concat_tables(parts).to_pandas().drop_duplicates("entity_id").set_index("entity_id")
 
 
-def write_chunk(path, queries, truth_table, weights, val_ids, target_index) -> dict[str, set[str]]:
+def write_chunk(path, queries, truth_table, weights, val_ids, target_index,
+                top_k: int = SUBMITTED_TOP_K) -> dict[str, set[str]]:
     entity_ids = queries["entity_id"].to_pylist()
     ground_truth = truth_for(truth_table, entity_ids)
-    ranked = generate_ranked_candidates(queries, None, None, target_index=target_index)
+    ranked = generate_ranked_candidates(queries, None, None, target_index=target_index,
+                                        top_k=top_k)
     candidates = {
         entity_id: [candidate_id for candidate_id, _vote in rows]
         for entity_id, rows in ranked.items()
@@ -292,8 +297,11 @@ def main() -> int:
         queries = source1.slice(start, args.chunk_size)
         path = args.chunk_dir / f"part-{start:07d}.parquet"
         print(f"chunk {start}:{start + len(queries)}", flush=True)
+        # --compare scores ranks up to 50, so it needs the top 50. A normal
+        # run trains on the submitted list length, like prediction.
         val_truth.update(write_chunk(
             path, queries, truth_table, weights, val_ids, target_index,
+            top_k=max(50, SUBMITTED_TOP_K) if args.compare else SUBMITTED_TOP_K,
         ))
         if path.exists():
             paths.append(path)

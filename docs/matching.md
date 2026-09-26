@@ -109,6 +109,33 @@ preprocessing fixes. 20,000 Source 1 entities against all Source 2/3 targets,
 - The oracle ceiling of the same candidates is about 0.954. The gap has to
   come from features and the model.
 
+## List length
+
+`python scripts/train.py --sample 20000 --seed 42 --compare`, 26 Sep 2026:
+the same 20,000 Source 1 entities and 4,000-entity holdout as
+`reports/matcher_holdout_26sep2026.pdf`, trained on the top 50 and scored at
+each K. The reported score decides each holdout half at the other half's
+threshold.
+
+| Holdout macro F0.5 | Top 20 | Top 30 | Top 50 |
+| --- | ---: | ---: | ---: |
+| Original 13 features, 15 keys, name-only ranking (PDF) | 0.893 | 0.893 | 0.896 |
+| All 19 features, 15 keys, name-only ranking (PDF) | 0.914 | 0.915 | 0.919 |
+| Original 13 features, 16 keys, skeleton ranking | 0.896 | 0.896 | 0.895 |
+| **All 19 features, 16 keys, skeleton ranking** | **0.924** | **0.924** | **0.925** |
+| Candidates per entity | 19.6 | 28.8 | 45.3 |
+
+- With the skeleton ranking, top 20 is 0.0008 below top 50, within holdout
+  noise. **`SUBMITTED_TOP_K` is 20**, and a normal `train.py` run now trains
+  on the top 20, like prediction. `--compare` still builds the top 50 so it
+  can score each K.
+- All 19 features at top 20: India 0.887 (was 0.860), US 0.947. Pair
+  precision 0.970, pair recall 0.855 against a candidate ceiling of 0.947.
+  The matcher still skips true pairs.
+- `name_phonetic` alone added 0.014 on these candidates (0.895 → 0.909),
+  up from 0.008 on the old ones: more cross-script true pairs now reach the
+  matcher.
+
 ## Open items
 
 Most important first. Tick an item in the commit that fixes it.
@@ -127,12 +154,9 @@ Most important first. Tick an item in the commit that fixes it.
 - [x] Training and tests share `suffix_agreement` and `as_text`.
 - [x] A missing legal suffix is unknown in `name_suffix_agree`, not a disagreement.
 - [x] The booster is stored with XGBoost's own bytes, not a pickled sklearn wrapper.
-- [ ] Rerun the list-length comparison on the all-16 candidates with the
-  skeleton ranking. The comparison in
-  `reports/matcher_holdout_26sep2026.pdf` (top 20 0.914, top 30 0.915,
-  top 50 0.919) used the name-only ranking, which cut most cross-script true
-  pairs from the top 20. The new ranking keeps 0.946 of true pairs in the
-  top 20 (was 0.920), so the gap to top 50 may close.
+- [x] Rerun the list-length comparison on the all-16 candidates with the
+  skeleton ranking. Top 20 and top 50 are tied within noise, so K is locked
+  at 20 (see "List length" below).
 - [ ] Rerun the 20k holdout on the 2026-09-26 preprocessing and the latest
   feature code, and replace the table above.
 - [ ] Train on more than the 20k default sample.
