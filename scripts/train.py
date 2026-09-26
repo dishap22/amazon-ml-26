@@ -32,7 +32,7 @@ from business_entity_resolution.features import (  # noqa: E402
     FEATURE_COLUMNS, build_features, build_labels, fit_token_weights, iter_pairs,
 )
 from business_entity_resolution.models.matcher import (  # noqa: E402
-    decisions_at_threshold, tune_threshold,
+    cross_fit_decisions, decisions_at_threshold, tune_threshold,
 )
 from business_entity_resolution.models.train import (  # noqa: E402
     fit_from_chunks, train_validation_split,
@@ -165,12 +165,20 @@ def main() -> int:
         probability_parts.append(matcher.predict_proba(held_out[FEATURE_COLUMNS]))
         del frame, held_out
     probabilities = np.concatenate(probability_parts) if probability_parts else np.empty(0)
+    # The saved threshold uses every held-out entity. The reported score
+    # decides each half of them at the threshold tuned on the other half.
     matcher.threshold = tune_threshold(probabilities, groups, candidate_ids, val_truth)
-    predicted = decisions_at_threshold(probabilities, groups, candidate_ids, matcher.threshold)
+    in_sample = macro_fbeta(
+        decisions_at_threshold(probabilities, groups, candidate_ids, matcher.threshold), val_truth,
+    )
+    predicted, half_thresholds = cross_fit_decisions(
+        probabilities, groups, candidate_ids, val_truth, args.seed,
+    )
     score = macro_fbeta(predicted, val_truth)
     by_country = macro_fbeta_by_group(predicted, val_truth, countries)
-    print(f"threshold {matcher.threshold:.4f}")
-    print(f"holdout macro F0.5 {score:.4f}")
+    print(f"threshold {matcher.threshold:.4f} (halves chose "
+          f"{half_thresholds[0]:.4f} and {half_thresholds[1]:.4f})")
+    print(f"holdout macro F0.5 {score:.4f} (in-sample {in_sample:.4f}, optimistic)")
     print("by country")
     for country, country_score in by_country.items():
         print(f"  {country}  {country_score:.4f}")

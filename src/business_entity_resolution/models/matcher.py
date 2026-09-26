@@ -136,3 +136,42 @@ def tune_threshold(
             best_score = score
             best_threshold = float(threshold)
     return best_threshold
+
+
+def cross_fit_decisions(
+    probabilities,
+    groups,
+    candidates,
+    ground_truth: dict[str, set[str]],
+    seed: int = 42,
+) -> tuple[dict[str, set[str]], list[float]]:
+    """Decide each half of the validation entities at the other half's threshold.
+
+    Tuning a threshold on entities and then scoring those same entities
+    overstates the score. Scoring these decisions gives an estimate that no
+    entity helped choose its own threshold. Returns the decisions for every
+    validation entity and the two thresholds.
+    """
+    ids = sorted(ground_truth)
+    if len(ids) < 2:
+        raise ValueError("need at least two validation entities to cross-fit")
+    probabilities = np.asarray(probabilities, dtype=np.float64)
+    groups = np.asarray(groups, dtype=object)
+    candidates = np.asarray(candidates, dtype=object)
+    order = np.random.default_rng(seed).permutation(len(ids))
+    middle = len(ids) // 2
+    halves = [{ids[i] for i in order[:middle]}, {ids[i] for i in order[middle:]}]
+    predicted: dict[str, set[str]] = {}
+    thresholds = []
+    for tune_half, score_half in (halves, halves[::-1]):
+        tune_rows = np.fromiter((group in tune_half for group in groups), bool, len(groups))
+        score_rows = np.fromiter((group in score_half for group in groups), bool, len(groups))
+        threshold = tune_threshold(
+            probabilities[tune_rows], groups[tune_rows], candidates[tune_rows],
+            {entity_id: ground_truth[entity_id] for entity_id in tune_half},
+        )
+        thresholds.append(threshold)
+        predicted.update(decisions_at_threshold(
+            probabilities[score_rows], groups[score_rows], candidates[score_rows], threshold,
+        ))
+    return predicted, thresholds

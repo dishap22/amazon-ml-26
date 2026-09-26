@@ -15,7 +15,9 @@ from business_entity_resolution.models import (  # noqa: E402
     Matcher, fit_from_chunks, train_matcher, train_validation_split, tune_threshold,
 )
 from business_entity_resolution.evaluation.evaluate import macro_fbeta  # noqa: E402
-from business_entity_resolution.models.matcher import decisions_at_threshold  # noqa: E402
+from business_entity_resolution.models.matcher import (  # noqa: E402
+    cross_fit_decisions, decisions_at_threshold,
+)
 
 
 def test_split_is_by_entity_and_deterministic():
@@ -36,6 +38,25 @@ def test_threshold_prefers_fewer_false_merges():
     assert threshold > 0.6
     predicted = decisions_at_threshold([0.9, 0.6, 0.6], ["A", "A", "B"], ["x", "y", "z"], threshold)
     assert macro_fbeta(predicted, ground_truth) == 1.0
+
+
+def test_cross_fit_scores_each_half_at_the_other_halfs_threshold():
+    # A wants a threshold in (0.5, 0.7]; B wants one at or below 0.4.
+    # One shared threshold scores 0.78 in-sample, but neither entity may
+    # choose its own, so A is decided at 0.4 and B at 0.7.
+    probabilities = [0.7, 0.5, 0.4]
+    groups = ["A", "A", "B"]
+    candidates = ["x", "y", "z"]
+    truth = {"A": {"x"}, "B": {"z"}}
+    in_sample = macro_fbeta(
+        decisions_at_threshold(probabilities, groups, candidates,
+                               tune_threshold(probabilities, groups, candidates, truth)),
+        truth,
+    )
+    predicted, thresholds = cross_fit_decisions(probabilities, groups, candidates, truth)
+    assert sorted(thresholds) == [0.4, 0.7]
+    assert predicted.get("A") == {"x", "y"} and not predicted.get("B")
+    assert macro_fbeta(predicted, truth) < in_sample
 
 
 def test_matcher_trains_on_train_entities_only_and_roundtrips(tmp_path=None):
