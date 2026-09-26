@@ -151,6 +151,7 @@ def main() -> int:
 
     print("fitting", flush=True)
     matcher = fit_from_chunks(paths, {"n_estimators": args.n_estimators, "seed": args.seed})
+    matcher.token_weights = weights
     groups: list[str] = []
     candidate_ids: list[str] = []
     probability_parts = []

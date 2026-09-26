@@ -1,5 +1,6 @@
 """Matcher and entity-split tests. Run with `python tests/test_train.py`."""
 
+import pickle
 import sys
 import tempfile
 from pathlib import Path
@@ -65,12 +66,28 @@ def test_matcher_trains_on_train_entities_only_and_roundtrips(tmp_path=None):
     assert 0.0 < matcher.threshold <= 0.99
     probabilities = matcher.predict_proba(frame)
     assert ((probabilities >= matcher.threshold) == matcher.predict(frame)).all()
+    matcher.token_weights = {"cascade": 3.2, "services": 1.1, "__unseen__": 4.0}
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "matcher.pkl"
         matcher.save(path)
         loaded = Matcher.load(path)
     assert loaded.threshold == matcher.threshold
+    assert loaded.token_weights == matcher.token_weights
     assert np.allclose(loaded.predict_proba(frame), probabilities)
+
+
+def test_loading_a_matcher_without_token_weights_fails():
+    # Files written before the weights were saved would silently leave
+    # name_rare_overlap missing at prediction time.
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "old.pkl"
+        with path.open("wb") as handle:
+            pickle.dump({"model": None, "threshold": 0.5}, handle)
+        try:
+            Matcher.load(path)
+        except ValueError:
+            return
+    raise AssertionError("an old matcher file without token weights must not load")
 
 
 def test_chunked_fit_reads_training_rows_only():

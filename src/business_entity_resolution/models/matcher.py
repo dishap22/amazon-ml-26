@@ -30,11 +30,17 @@ DEFAULT_XGB = {
 
 
 class Matcher:
-    """Wraps the pair classifier and the decision threshold."""
+    """Wraps the pair classifier, the decision threshold, and the token weights.
 
-    def __init__(self, model=None, threshold: float = 0.5):
+    ``token_weights`` are the IDF weights ``name_rare_overlap`` was trained
+    with. Prediction must build features with these same weights; without
+    them the column is all missing and the model sees inputs it never trained on.
+    """
+
+    def __init__(self, model=None, threshold: float = 0.5, token_weights: dict[str, float] | None = None):
         self.model = model
         self.threshold = threshold
+        self.token_weights = token_weights
 
     def fit(self, features, labels, config: dict | None = None) -> "Matcher":
         """Train the pair classifier. Missing feature values stay missing."""
@@ -71,14 +77,27 @@ class Matcher:
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(path.suffix + ".tmp")
         with temporary.open("wb") as handle:
-            pickle.dump({"model": self.model, "threshold": self.threshold}, handle)
+            pickle.dump({
+                "model": self.model,
+                "threshold": self.threshold,
+                "token_weights": self.token_weights,
+            }, handle)
         temporary.replace(path)
 
     @classmethod
     def load(cls, path) -> "Matcher":
         with Path(path).open("rb") as handle:
             payload = pickle.load(handle)
-        return cls(model=payload["model"], threshold=float(payload["threshold"]))
+        if "token_weights" not in payload:
+            raise ValueError(
+                f"{path} was saved without token weights, so name_rare_overlap "
+                "cannot be rebuilt at prediction time. Retrain with scripts/train.py."
+            )
+        return cls(
+            model=payload["model"],
+            threshold=float(payload["threshold"]),
+            token_weights=payload["token_weights"],
+        )
 
 
 def decisions_at_threshold(probabilities, groups, candidates, threshold: float) -> dict[str, set[str]]:
