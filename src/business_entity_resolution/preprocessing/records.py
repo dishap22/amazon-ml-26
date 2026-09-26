@@ -14,6 +14,7 @@ from pathlib import Path
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
+from tqdm import tqdm
 
 from .normalize_addresses import normalize_address_parts
 from .normalize_names import normalize_name_parts
@@ -159,7 +160,9 @@ def write_preprocessed_parquet(
         if records.empty:
             preprocess_records(records).to_parquet(temporary, index=False)
         else:
-            for start in range(0, len(records), chunk_size):
+            starts = range(0, len(records), chunk_size)
+            progress = tqdm(starts, desc=path.stem, unit="chunk", total=len(starts))
+            for start in progress:
                 chunk = _preprocess_chunk(records.iloc[start:start + chunk_size])
                 table = pa.Table.from_pandas(chunk, preserve_index=False)
                 if writer is None:

@@ -17,6 +17,9 @@ indic_transliteration==2.3.82
 # Model
 xgboost==2.1.2
 
+# Progress bars for long-running scripts
+tqdm==4.70.1
+
 # Notebooks
 jupyter==1.1.1
 matplotlib==3.9.2

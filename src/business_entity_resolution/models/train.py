@@ -114,11 +114,18 @@ class FeatureChunkIter:
         return self._iter
 
 
-def fit_from_chunks(paths, config: dict | None = None, columns=None) -> Matcher:
+def fit_from_chunks(paths, config: dict | None = None, columns=None,
+                    checkpoint_dir=None) -> Matcher:
     """Fit the trees on training rows stored in feature parquet chunks.
 
     ``columns`` selects which feature columns the trees see. The saved
     matcher remembers that list so prediction uses the same ones.
+
+    ``checkpoint_dir``, if given, periodically saves the in-progress booster
+    there during training -- a crash-recovery artifact only. Nothing here
+    ever reads a checkpoint back in: every call starts a fresh fit from round
+    0. Do not add auto-resume without also guarding against a stale
+    checkpoint being picked up from an unrelated or edited run.
     """
     import xgboost as xgb
 
@@ -131,14 +138,22 @@ def fit_from_chunks(paths, config: dict | None = None, columns=None) -> Matcher:
     settings.pop("objective", None)
     settings.pop("eval_metric", None)
     settings.pop("tree_method", None)
+    device = settings.pop("device", "cpu")
     threads = settings.pop("n_jobs", -1)
     iterator = FeatureChunkIter(paths, feature_columns).iterator
     matrix = xgb.QuantileDMatrix(iterator)
+    callbacks = []
+    if checkpoint_dir is not None:
+        Path(checkpoint_dir).mkdir(parents=True, exist_ok=True)
+        callbacks.append(xgb.callback.TrainingCheckPoint(
+            directory=checkpoint_dir, name="matcher",
+        ))
     booster = xgb.train(
         {
             "objective": "binary:logistic",
             "eval_metric": "logloss",
             "tree_method": "hist",
+            "device": device,
             "eta": settings.pop("learning_rate", 0.05),
             "max_depth": settings.pop("max_depth", 6),
             "subsample": settings.pop("subsample", 0.8),
@@ -149,6 +164,7 @@ def fit_from_chunks(paths, config: dict | None = None, columns=None) -> Matcher:
         },
         matrix,
         num_boost_round=rounds,
+        callbacks=callbacks,
     )
     matcher = Matcher(
         model=booster,

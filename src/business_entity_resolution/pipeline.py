@@ -11,6 +11,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
+from tqdm import tqdm
 
 # Arrow-backed strings: one compact buffer per column instead of a Python
 # object per cell -- the 10M-row S2/S3 tables don't fit in RAM otherwise.
@@ -118,6 +119,9 @@ def run_pipeline(
     del source2, source3
 
     source1_ids = source1["entity_id"].to_pylist()
+    output_dir = Path(output_dir)
+    candidate_path = output_dir / "candidate_pairs.tsv"
+    matching_path = output_dir / "matching_results.tsv"
     candidates: dict[str, list[str]] = {}
     predicted: dict[str, set[str]] = {}
     feature_fields = [
@@ -126,7 +130,8 @@ def run_pipeline(
         "postal_code", "address_missing",
     ]
     model_columns = list(matcher.feature_columns or [])
-    for start in range(0, len(source1), chunk_size):
+    starts = range(0, len(source1), chunk_size)
+    for start in tqdm(starts, desc="chunks", unit="chunk"):
         queries = source1.slice(start, chunk_size)
         ranked = generate_ranked_candidates(queries, None, None, target_index=target_index)
         pairs = []
@@ -139,26 +144,27 @@ def run_pipeline(
                 pairs.append((entity_id, candidate_id))
                 votes.append(vote)
         candidates.update(found)
-        if not pairs:
-            continue
-        needed = pa.array(sorted({candidate_id for _, candidate_id in pairs}))
-        lookup = pa.concat_tables([
-            queries.select(feature_fields),
-            target_index.table.filter(pc.is_in(target_index.table["entity_id"], needed)).select(feature_fields),
-        ]).to_pandas().drop_duplicates("entity_id").set_index("entity_id")
-        features = build_features(pairs, lookup, matcher.token_weights, votes=votes)
-        if model_columns:
-            features = features[model_columns]
-        predicted.update(decisions_at_threshold(
-            matcher.predict_proba(features),
-            [source_id for source_id, _ in pairs],
-            [candidate_id for _, candidate_id in pairs],
-            matcher.threshold,
-        ))
+        if pairs:
+            needed = pa.array(sorted({candidate_id for _, candidate_id in pairs}))
+            lookup = pa.concat_tables([
+                queries.select(feature_fields),
+                target_index.table.filter(pc.is_in(target_index.table["entity_id"], needed)).select(feature_fields),
+            ]).to_pandas().drop_duplicates("entity_id").set_index("entity_id")
+            features = build_features(pairs, lookup, matcher.token_weights, votes=votes)
+            if model_columns:
+                features = features[model_columns]
+            predicted.update(decisions_at_threshold(
+                matcher.predict_proba(features),
+                [source_id for source_id, _ in pairs],
+                [candidate_id for _, candidate_id in pairs],
+                matcher.threshold,
+            ))
 
-    output_dir = Path(output_dir)
-    write_candidate_pairs(candidates, output_dir / "candidate_pairs.tsv", source1_ids=source1_ids)
-    write_matching_results(predicted, source1_ids, output_dir / "matching_results.tsv")
+        # Checkpoint after every chunk.
+        processed_so_far = source1_ids[:start + len(queries)]
+        write_candidate_pairs(candidates, candidate_path, source1_ids=processed_so_far)
+        write_matching_results(predicted, processed_so_far, matching_path)
+
     return predicted, candidates
 
 

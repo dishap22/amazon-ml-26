@@ -20,8 +20,10 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
+from tqdm import tqdm
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from business_entity_resolution.blocking.candidate_generation import (  # noqa: E402
     build_target_index, generate_ranked_candidates,
@@ -53,6 +55,24 @@ FEATURE_FIELDS = [
     "postal_code", "address_missing",
 ]
 
+# A chunk file is only reused across a rerun if it is newer than every one of
+# these. Anything newer here means the chunk is stale
+# and must be rebuilt, even if the file happens to still be on disk.
+CHUNK_WATCH_FILES = [
+    REPO_ROOT / "src/business_entity_resolution/blocking/candidate_generation.py",
+    REPO_ROOT / "src/business_entity_resolution/blocking/exact_blocking.py",
+    REPO_ROOT / "src/business_entity_resolution/blocking/fuzzy_blocking.py",
+    REPO_ROOT / "src/business_entity_resolution/features/feature_builder.py",
+    REPO_ROOT / "src/business_entity_resolution/features/name_features.py",
+    REPO_ROOT / "src/business_entity_resolution/features/address_features.py",
+    Path(__file__).resolve(),
+]
+
+# Manifest keys: everything that changes which entities land in which chunk,
+# or what a chunk contains. n_estimators/device only affect the later fit, so
+# changing those must not force every chunk to be rebuilt.
+MANIFEST_KEYS = ("sample", "val_fraction", "seed", "chunk_size", "compare")
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -63,9 +83,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--val-fraction", default=0.2, type=float)
     parser.add_argument("--seed", default=42, type=int)
     parser.add_argument("--n-estimators", default=300, type=int)
+    parser.add_argument("--device", default="cpu",
+                        help='xgboost device, e.g. "cpu" or "cuda"')
     parser.add_argument("--chunk-size", default=20_000, type=int,
                         help="Source 1 entities per feature parquet.")
     parser.add_argument("--chunk-dir", default="data/cache/train/feature_chunks", type=Path)
+    parser.add_argument("--force-chunks", action="store_true",
+                        help="rebuild every feature chunk even if a fresh one exists")
     parser.add_argument(
         "--compare",
         action="store_true",
@@ -227,10 +251,12 @@ def compare_models(paths, held, truth, countries, weights, args) -> int:
     rows = []
     out_dir = args.model_out.parent / "compare"
     out_dir.mkdir(parents=True, exist_ok=True)
-    config = {"n_estimators": args.n_estimators, "seed": args.seed, "token_weights": weights}
+    config = {"n_estimators": args.n_estimators, "seed": args.seed,
+              "token_weights": weights, "device": args.device}
     for name, columns, cutoffs in specs:
         print(f"fitting {name}", flush=True)
-        matcher = fit_from_chunks(paths, config, columns=columns)
+        matcher = fit_from_chunks(paths, config, columns=columns,
+                                  checkpoint_dir=args.model_out.parent / "checkpoints")
         for cutoff in cutoffs:
             result = score_slice(matcher, held, truth, countries, args.seed, cutoff)
             if cutoff == cutoffs[-1]:
@@ -268,6 +294,44 @@ def compare_models(paths, held, truth, countries, weights, args) -> int:
     return 0
 
 
+def _manifest_matches(chunk_dir: Path, args: argparse.Namespace) -> bool:
+    """True if a previous run's chunks were built from the same split/config."""
+    manifest_path = chunk_dir / "manifest.json"
+    if not manifest_path.exists():
+        return False
+    try:
+        saved = json.loads(manifest_path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return False
+    current = {key: getattr(args, key) for key in MANIFEST_KEYS}
+    current = {key: (str(value) if isinstance(value, Path) else value)
+              for key, value in current.items()}
+    return saved == current
+
+
+def _write_manifest(chunk_dir: Path, args: argparse.Namespace) -> None:
+    manifest = {key: getattr(args, key) for key in MANIFEST_KEYS}
+    manifest = {key: (str(value) if isinstance(value, Path) else value)
+               for key, value in manifest.items()}
+    (chunk_dir / "manifest.json").write_text(json.dumps(manifest))
+
+
+def _newest_watched_mtime(args: argparse.Namespace) -> float:
+    """mtime of the freshest input that could change a chunk's contents."""
+    watched = [
+        args.cache_dir / "preprocessed_source1.parquet",
+        args.cache_dir / "preprocessed_source2.parquet",
+        args.cache_dir / "preprocessed_source3.parquet",
+        args.cache_dir / "train_ground_truth.parquet",
+        *CHUNK_WATCH_FILES,
+    ]
+    return max(path.stat().st_mtime for path in watched if path.exists())
+
+
+def _chunk_is_fresh(path: Path, newest_watched: float) -> bool:
+    return path.exists() and path.stat().st_mtime >= newest_watched
+
+
 def main() -> int:
     args = parse_args()
     started = time.perf_counter()
@@ -287,16 +351,32 @@ def main() -> int:
     target_index = build_target_index(source2, source3)
     del source2, source3
 
-    if args.chunk_dir.exists():
+    args.chunk_dir.mkdir(parents=True, exist_ok=True)
+    resume = not args.force_chunks and _manifest_matches(args.chunk_dir, args)
+    if not resume:
         for old in args.chunk_dir.glob("part-*.parquet"):
             old.unlink()
-    args.chunk_dir.mkdir(parents=True, exist_ok=True)
+        _write_manifest(args.chunk_dir, args)
+    newest_watched = _newest_watched_mtime(args)
+
     paths = []
     val_truth: dict[str, set[str]] = {}
-    for start in range(0, len(source1), args.chunk_size):
+    reused = built = 0
+    starts = range(0, len(source1), args.chunk_size)
+    progress = tqdm(starts, desc="chunks", unit="chunk")
+    for start in progress:
         queries = source1.slice(start, args.chunk_size)
         path = args.chunk_dir / f"part-{start:07d}.parquet"
-        print(f"chunk {start}:{start + len(queries)}", flush=True)
+        if resume and _chunk_is_fresh(path, newest_watched):
+            reused += 1
+            chunk_entity_ids = queries["entity_id"].to_pylist()
+            ground_truth = truth_for(truth_table, chunk_entity_ids)
+            val_truth.update({entity_id: ground_truth[entity_id]
+                              for entity_id in chunk_entity_ids if entity_id in val_ids})
+            paths.append(path)
+            progress.set_postfix(reused=reused, built=built)
+            continue
+        built += 1
         # --compare scores ranks up to 50, so it needs the top 50. A normal
         # run trains on the submitted list length, like prediction.
         val_truth.update(write_chunk(
@@ -305,7 +385,8 @@ def main() -> int:
         ))
         if path.exists():
             paths.append(path)
-    print(f"{len(paths)} feature chunks", flush=True)
+        progress.set_postfix(reused=reused, built=built)
+    print(f"{len(paths)} feature chunks ({reused} reused, {built} rebuilt)", flush=True)
 
     if args.compare:
         held = held_out_rows(paths)
@@ -316,7 +397,9 @@ def main() -> int:
     print("fitting", flush=True)
     matcher = fit_from_chunks(
         paths,
-        {"n_estimators": args.n_estimators, "seed": args.seed, "token_weights": weights},
+        {"n_estimators": args.n_estimators, "seed": args.seed,
+         "token_weights": weights, "device": args.device},
+        checkpoint_dir=args.model_out.parent / "checkpoints",
     )
     groups: list[str] = []
     candidate_ids: list[str] = []

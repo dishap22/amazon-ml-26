@@ -26,6 +26,7 @@ DEFAULT_XGB = {
     "objective": "binary:logistic",
     "eval_metric": "logloss",
     "tree_method": "hist",
+    "device": "cpu",
     "n_jobs": -1,
 }
 
