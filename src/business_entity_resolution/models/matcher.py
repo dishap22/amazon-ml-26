@@ -11,6 +11,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
+from tqdm import tqdm
 
 from business_entity_resolution.evaluation.evaluate import macro_fbeta
 from business_entity_resolution.features.feature_builder import BASELINE_COLUMNS, FEATURE_COLUMNS
@@ -155,11 +156,13 @@ def tune_threshold(
     candidates,
     ground_truth: dict[str, set[str]],
     grid: np.ndarray | None = None,
+    desc: str | None = None,
 ) -> float:
     """Pick the threshold maximising macro F0.5 over Source 1 entities.
 
     `ground_truth` must include every validation entity, with an empty set for
     singletons. Ties keep the higher threshold, which makes fewer merges.
+    A ``desc`` shows a progress bar over the grid under that label.
     """
     if not ground_truth:
         raise ValueError("ground_truth is empty")
@@ -170,6 +173,8 @@ def tune_threshold(
         grouped[group].append((float(probability), str(candidate)))
     best_threshold = float(grid[0])
     best_score = -1.0
+    if desc is not None:
+        grid = tqdm(grid, desc=desc, unit="threshold")
     for threshold in grid:
         predicted = {
             entity_id: {candidate for probability, candidate in rows if probability >= threshold}
@@ -189,6 +194,7 @@ def cross_fit_decisions(
     candidates,
     ground_truth: dict[str, set[str]],
     seed: int = 42,
+    desc: str | None = None,
 ) -> tuple[dict[str, set[str]], list[float]]:
     """Decide each half of the validation entities at the other half's threshold.
 
@@ -208,12 +214,13 @@ def cross_fit_decisions(
     halves = [{ids[i] for i in order[:middle]}, {ids[i] for i in order[middle:]}]
     predicted: dict[str, set[str]] = {}
     thresholds = []
-    for tune_half, score_half in (halves, halves[::-1]):
+    for half, (tune_half, score_half) in enumerate((halves, halves[::-1]), start=1):
         tune_rows = np.fromiter((group in tune_half for group in groups), bool, len(groups))
         score_rows = np.fromiter((group in score_half for group in groups), bool, len(groups))
         threshold = tune_threshold(
             probabilities[tune_rows], groups[tune_rows], candidates[tune_rows],
             {entity_id: ground_truth[entity_id] for entity_id in tune_half},
+            desc=None if desc is None else f"{desc} half {half}",
         )
         thresholds.append(threshold)
         predicted.update(decisions_at_threshold(

@@ -43,6 +43,7 @@ from business_entity_resolution.models.matcher import (  # noqa: E402
 from business_entity_resolution.models.train import (  # noqa: E402
     fit_from_chunks, train_validation_split,
 )
+from business_entity_resolution.progress import log  # noqa: E402
 
 READ_COLUMNS = [
     "entity_id", "country", "name_norm", "name_core", "name_glued", "name_variants",
@@ -105,9 +106,13 @@ def load_tables(args):
             len(source1), size=args.sample, replace=False,
         ))
         source1 = source1.take(pa.array(pick))
+    log(f"source 1: {len(source1):,} rows")
     source2 = pq.read_table(args.cache_dir / "preprocessed_source2.parquet", columns=READ_COLUMNS)
+    log(f"source 2: {len(source2):,} rows")
     source3 = pq.read_table(args.cache_dir / "preprocessed_source3.parquet", columns=READ_COLUMNS)
+    log(f"source 3: {len(source3):,} rows")
     truth = pq.read_table(args.cache_dir / "train_ground_truth.parquet")
+    log(f"ground truth: {len(truth):,} rows")
     return source1, source2, source3, truth
 
 
@@ -335,7 +340,7 @@ def _chunk_is_fresh(path: Path, newest_watched: float) -> bool:
 def main() -> int:
     args = parse_args()
     started = time.perf_counter()
-    print("loading", flush=True)
+    log("loading preprocessed tables")
     source1, source2, source3, truth_table = load_tables(args)
     entity_ids = source1["entity_id"].to_pylist()
     countries = dict(zip(entity_ids, source1["country"].to_pylist()))
@@ -346,10 +351,12 @@ def main() -> int:
         if entity_id not in val_ids and isinstance(name, str)
     ]
     weights = fit_token_weights(names)
-    print(f"split {len(train_ids)} train / {len(val_ids)} val entities, {len(weights)} token weights", flush=True)
-    print("indexing targets", flush=True)
+    log(f"split {len(train_ids):,} train / {len(val_ids):,} val entities, "
+        f"{len(weights):,} token weights")
+    log(f"indexing {len(source2) + len(source3):,} targets")
     target_index = build_target_index(source2, source3)
     del source2, source3
+    log("target index built")
 
     args.chunk_dir.mkdir(parents=True, exist_ok=True)
     resume = not args.force_chunks and _manifest_matches(args.chunk_dir, args)
@@ -386,7 +393,7 @@ def main() -> int:
         if path.exists():
             paths.append(path)
         progress.set_postfix(reused=reused, built=built)
-    print(f"{len(paths)} feature chunks ({reused} reused, {built} rebuilt)", flush=True)
+    log(f"{len(paths)} feature chunks ({reused} reused, {built} rebuilt)")
 
     if args.compare:
         held = held_out_rows(paths)
@@ -394,7 +401,7 @@ def main() -> int:
         print(f"compare finished in {time.perf_counter() - started:.0f}s")
         return 0
 
-    print("fitting", flush=True)
+    log("fitting")
     matcher = fit_from_chunks(
         paths,
         {"n_estimators": args.n_estimators, "seed": args.seed,
@@ -404,7 +411,7 @@ def main() -> int:
     groups: list[str] = []
     candidate_ids: list[str] = []
     probability_parts = []
-    for path in paths:
+    for path in tqdm(paths, desc="scoring held-out", unit="chunk"):
         frame = pd.read_parquet(path)
         held_out = frame[frame["is_val"].astype(bool)]
         if held_out.empty:
@@ -414,14 +421,16 @@ def main() -> int:
         probability_parts.append(matcher.predict_proba(held_out[FEATURE_COLUMNS]))
         del frame, held_out
     probabilities = np.concatenate(probability_parts) if probability_parts else np.empty(0)
+    log(f"scored {len(probabilities):,} held-out pairs for {len(val_truth):,} entities")
     # The saved threshold uses every held-out entity. The reported score
     # decides each half of them at the threshold tuned on the other half.
-    matcher.threshold = tune_threshold(probabilities, groups, candidate_ids, val_truth)
+    matcher.threshold = tune_threshold(probabilities, groups, candidate_ids, val_truth,
+                                       desc="tuning threshold")
     in_sample = macro_fbeta(
         decisions_at_threshold(probabilities, groups, candidate_ids, matcher.threshold), val_truth,
     )
     predicted, half_thresholds = cross_fit_decisions(
-        probabilities, groups, candidate_ids, val_truth, args.seed,
+        probabilities, groups, candidate_ids, val_truth, args.seed, desc="cross-fit",
     )
     score = macro_fbeta(predicted, val_truth)
     by_country = macro_fbeta_by_group(predicted, val_truth, countries)
@@ -433,7 +442,7 @@ def main() -> int:
         print(f"  {country}  {country_score:.4f}")
     print(format_report(error_breakdown(predicted, val_truth)))
     matcher.save(args.model_out)
-    print(f"saved {args.model_out} in {time.perf_counter() - started:.0f}s")
+    log(f"saved {args.model_out} in {time.perf_counter() - started:.0f}s")
     return 0
 
 

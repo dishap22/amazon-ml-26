@@ -11,8 +11,10 @@ from pathlib import Path
 import numpy as np
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
+from tqdm import tqdm
 
 from business_entity_resolution.features.feature_builder import FEATURE_COLUMNS
+from business_entity_resolution.progress import log
 
 from .matcher import DEFAULT_XGB, Matcher, tune_threshold
 
@@ -89,15 +91,27 @@ class FeatureChunkIter:
                 self.files = [Path(path) for path in files]
                 self.feature_columns = list(feature_columns)
                 self.index = 0
+                self.passes = 0
+                self.bar = None
                 super().__init__()
 
             def reset(self):
                 self.index = 0
+                if self.bar is not None:
+                    self.bar.close()
+                    self.bar = None
 
             def next(self, input_data):
+                if self.bar is None and self.index == 0:
+                    # QuantileDMatrix reads every file several times
+                    # (sketching, then data), so number each pass.
+                    self.passes += 1
+                    self.bar = tqdm(total=len(self.files), unit="chunk",
+                                    desc=f"matrix pass {self.passes}")
                 while self.index < len(self.files):
                     path = self.files[self.index]
                     self.index += 1
+                    self.bar.update(1)
                     table = pq.read_table(path, columns=[*self.feature_columns, "label", "is_val"])
                     table = table.filter(pc.equal(table["is_val"], False))
                     if table.num_rows == 0:
@@ -105,6 +119,9 @@ class FeatureChunkIter:
                     frame = table.select([*self.feature_columns, "label"]).to_pandas()
                     input_data(data=frame[self.feature_columns], label=frame["label"])
                     return 1
+                if self.bar is not None:
+                    self.bar.close()
+                    self.bar = None
                 return 0
 
         self._iter = _Iter(paths, columns or FEATURE_COLUMNS)
@@ -112,6 +129,29 @@ class FeatureChunkIter:
     @property
     def iterator(self):
         return self._iter
+
+
+def _round_progress(rounds: int):
+    """xgboost callback: a tqdm bar over boosting rounds with the train logloss."""
+    import xgboost as xgb
+
+    class _Progress(xgb.callback.TrainingCallback):
+        def before_training(self, model):
+            self.bar = tqdm(total=rounds, desc="boosting", unit="round")
+            return model
+
+        def after_iteration(self, model, epoch, evals_log):
+            losses = evals_log.get("train", {}).get("logloss")
+            if losses:
+                self.bar.set_postfix(logloss=f"{losses[-1]:.5f}", refresh=False)
+            self.bar.update(1)
+            return False
+
+        def after_training(self, model):
+            self.bar.close()
+            return model
+
+    return _Progress()
 
 
 def fit_from_chunks(paths, config: dict | None = None, columns=None,
@@ -141,8 +181,11 @@ def fit_from_chunks(paths, config: dict | None = None, columns=None,
     device = settings.pop("device", "cpu")
     threads = settings.pop("n_jobs", -1)
     iterator = FeatureChunkIter(paths, feature_columns).iterator
+    log(f"building training matrix from {len(paths)} chunks, {len(feature_columns)} features")
     matrix = xgb.QuantileDMatrix(iterator)
-    callbacks = []
+    log(f"training matrix {matrix.num_row():,} rows; {rounds} rounds on {device}")
+    # The train logloss is cheap: xgboost caches predictions on the training matrix.
+    callbacks = [_round_progress(rounds)]
     if checkpoint_dir is not None:
         Path(checkpoint_dir).mkdir(parents=True, exist_ok=True)
         callbacks.append(xgb.callback.TrainingCheckPoint(
@@ -164,8 +207,11 @@ def fit_from_chunks(paths, config: dict | None = None, columns=None,
         },
         matrix,
         num_boost_round=rounds,
+        evals=[(matrix, "train")],
+        verbose_eval=False,
         callbacks=callbacks,
     )
+    log("fit finished")
     matcher = Matcher(
         model=booster,
         token_weights=settings.pop("token_weights", None),

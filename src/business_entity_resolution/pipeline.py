@@ -98,11 +98,13 @@ def run_pipeline(
     )
     from business_entity_resolution.features import build_features
     from business_entity_resolution.models.matcher import Matcher, decisions_at_threshold
+    from business_entity_resolution.progress import log
 
     if matcher is None:
         if model_path is None:
             raise ValueError("run_pipeline needs a matcher or model_path")
         matcher = Matcher.load(model_path)
+        log(f"loaded {model_path} (threshold {matcher.threshold:.4f})")
     if matcher.token_weights is None:
         raise ValueError("matcher is missing token_weights; retrain with scripts/train.py")
 
@@ -112,11 +114,15 @@ def run_pipeline(
         "legal_suffix", "name_phonetic_skeleton", "name_script", "address_norm", "house_number", "city",
         "state", "postal_code", "address_missing",
     ]
+    log(f"loading preprocessed tables from {cache_dir}")
     source1 = pq.read_table(cache_dir / "preprocessed_source1.parquet", columns=columns)
     source2 = pq.read_table(cache_dir / "preprocessed_source2.parquet", columns=columns)
     source3 = pq.read_table(cache_dir / "preprocessed_source3.parquet", columns=columns)
+    log(f"source 1/2/3: {len(source1):,} / {len(source2):,} / {len(source3):,} rows")
+    log(f"indexing {len(source2) + len(source3):,} targets")
     target_index = build_target_index(source2, source3)
     del source2, source3
+    log("target index built")
 
     source1_ids = source1["entity_id"].to_pylist()
     output_dir = Path(output_dir)
@@ -131,7 +137,9 @@ def run_pipeline(
     ]
     model_columns = list(matcher.feature_columns or [])
     starts = range(0, len(source1), chunk_size)
-    for start in tqdm(starts, desc="chunks", unit="chunk"):
+    total_pairs = 0
+    progress = tqdm(starts, desc="chunks", unit="chunk")
+    for start in progress:
         queries = source1.slice(start, chunk_size)
         ranked = generate_ranked_candidates(queries, None, None, target_index=target_index)
         pairs = []
@@ -164,7 +172,11 @@ def run_pipeline(
         processed_so_far = source1_ids[:start + len(queries)]
         write_candidate_pairs(candidates, candidate_path, source1_ids=processed_so_far)
         write_matching_results(predicted, processed_so_far, matching_path)
+        total_pairs += len(pairs)
+        progress.set_postfix(pairs=total_pairs, matched=len(predicted))
 
+    log(f"wrote {candidate_path} ({total_pairs:,} pairs) and {matching_path} "
+        f"({len(predicted):,} of {len(source1_ids):,} entities matched)")
     return predicted, candidates
 
 
