@@ -10,6 +10,7 @@ Usage:
 """
 
 import argparse
+import gc
 import json
 import sys
 import time
@@ -394,6 +395,17 @@ def main() -> int:
             paths.append(path)
         progress.set_postfix(reused=reused, built=built)
     log(f"{len(paths)} feature chunks ({reused} reused, {built} rebuilt)")
+
+    # Blocking is done and everything below reads the chunk files. The target
+    # index (Source 2+3 plus every strategy's keys) is the largest thing in
+    # memory, and `queries` is a slice that keeps all of source1's buffers
+    # alive. Arrow keeps freed memory in its own pool, so hand it back too,
+    # or the XGBoost matrix cannot reuse it.
+    del target_index, source1, truth_table, names, entity_ids
+    queries = None
+    gc.collect()
+    pa.default_memory_pool().release_unused()
+    log("released blocking memory")
 
     if args.compare:
         held = held_out_rows(paths)
